@@ -104,7 +104,7 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
         // spawn_agent 本身是非变更的（它会不会变更取决于子 Agent 工具集）
         isMutating: false,
 
-        async execute(input): Promise<ToolResult> {
+        async execute(input, options): Promise<ToolResult> {
             const task = input['task'] as string | undefined
             const context = input['context'] as string | undefined
             const maxSteps = (input['max_steps'] as number | undefined) ?? defaultMaxSteps
@@ -141,7 +141,7 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
             // ── 执行子 Agent ─────────────────────────────────────────────────
             let result
             try {
-                result = await childSession.runTurn(agentInput)
+                result = await childSession.runTurn(agentInput, options)
             } catch (err) {
                 return {
                     output: `Sub-agent [${childId.slice(0, 8)}] failed: ${(err as Error).message}`,
@@ -160,6 +160,9 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
                   `\n...[truncated] Sub-agent output too long (${rawText.length} chars, max ${MAX_RESULT_CHARS})`
                 : rawText
 
+            if (result.status === 'cancelled') {
+                return { output: finalText, isError: true }
+            }
             if (result.status === 'error') {
                 return {
                     output: [

@@ -2,6 +2,7 @@
  * @file MCP 客户端，管理 MCP Server 连接、工具发现和工具调用。
  */
 
+import { withRequestController } from '../utils/abort.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -280,22 +281,21 @@ export class McpClientPool {
         serverName: string,
         toolName: string,
         args: Record<string, unknown>,
+        signal?: AbortSignal,
     ): Promise<string> {
-        const conn = this.connections.get(serverName)
-        if (!conn) {
-            throw new Error(
-                `MCP server "${serverName}" not connected`,
-            )
-        }
+        const result = await withRequestController(signal, async requestSignal => {
+            const conn = this.connections.get(serverName)
+            if (!conn) throw new Error(`MCP server "${serverName}" not connected`)
 
-        const result = await withTimeout(
-            conn.client.callTool({
-                name: toolName,
-                arguments: args,
-            }),
-            conn.timeoutMs,
-            `MCP callTool "${serverName}.${toolName}"`,
-        )
+            return withTimeout(
+                conn.client.callTool({
+                    name: toolName,
+                    arguments: args,
+                }, undefined, { signal: requestSignal }),
+                conn.timeoutMs,
+                `MCP callTool "${serverName}.${toolName}"`,
+            )
+        })
 
         const output = formatMcpContent(result.content)
         if (result.isError) {

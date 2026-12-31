@@ -4,7 +4,8 @@
  * 覆盖：shell 解析、正常执行、非零退出码、安全拦截、超时终止、输出截断。
  */
 
-import { describe, it, expect } from 'vitest'
+import { getEventListeners } from 'node:events'
+import { describe, it, expect, vi } from 'vitest'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -204,4 +205,73 @@ describe('bashTool execution', () => {
             await fs.rm(tempDir, { recursive: true, force: true })
         }
     })
+})
+
+describe('bashTool cancellation', () => {
+    it('does not launch a pre-aborted command', async () => {
+        const result = await bashTool.execute({
+            command: `${nodeExe} -e "process.stdout.write('ran')"`,
+        }, { signal: AbortSignal.abort() })
+        expect(result).toEqual({ output: 'Cancelled by user.', isError: true })
+    })
+
+    it('removes the abort handler on normal exit', async () => {
+        const signal = new AbortController().signal
+        const result = await bashTool.execute({ command: `${nodeExe} -v` }, { signal })
+        expect(result.isError).toBeUndefined()
+        expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+    })
+
+    it('kills a running process and its grandchild before the command timeout', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cclin-bash-abort-'))
+        const script = path.join(dir, 'tree.cjs')
+        const ready = path.join(dir, 'ready.json')
+        const controller = new AbortController()
+        const { signal } = controller
+        let running: ReturnType<typeof bashTool.execute> | undefined
+        let pids: number[] = []
+        try {
+            // The innermost process publishes both PIDs only after it has started.
+            await fs.writeFile(script, `
+                if (process.argv[2] === 'child') {
+                    require('node:fs').writeFileSync(process.argv[3], JSON.stringify([process.ppid, process.pid]))
+                } else {
+                    require('node:child_process').spawn(process.execPath, [__filename, 'child', process.argv[2]], {
+                        stdio: 'inherit'
+                    })
+                }
+                setTimeout(() => {}, 60000)
+            `)
+            running = bashTool.execute({
+                command: `${nodeExe} "${script}" "${ready}"`,
+                timeout_ms: 45_000,
+            }, { signal })
+            await vi.waitFor(async () => {
+                pids = JSON.parse(await fs.readFile(ready, 'utf8'))
+                expect(pids).toHaveLength(2)
+            }, { timeout: 15_000 })
+            controller.abort()
+            expect(await running).toEqual({ output: 'Cancelled by user.', isError: true })
+            expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+            await vi.waitFor(async () => {
+                for (const pid of pids) {
+                    try {
+                        process.kill(pid, 0)
+                        // A Linux container's PID 1 may leave killed processes unreaped.
+                        if (process.platform === 'linux') {
+                            const stat = await fs.readFile(`/proc/${pid}/stat`, 'utf8')
+                            if (stat.includes(') Z ')) continue
+                        }
+                        throw new Error(`Process ${pid} is still running`)
+                    } catch (err) {
+                        if (!['ESRCH', 'ENOENT'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err
+                    }
+                }
+            }, { timeout: 5_000 })
+        } finally {
+            controller.abort()
+            await running?.catch(() => {})
+            await fs.rm(dir, { recursive: true, force: true })
+        }
+    }, 30_000)
 })

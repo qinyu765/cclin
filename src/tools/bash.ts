@@ -7,6 +7,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { ToolDefinition, ToolResult } from '../types.js'
+import { CANCELLED } from '../utils/abort.js'
 import { classifyCommand } from './safety.js'
 
 export const DEFAULT_TIMEOUT_MS = 30_000
@@ -244,6 +245,7 @@ function decodeStream(
 function runCommand(
     command: string,
     timeoutMs: number,
+    signal?: AbortSignal,
 ): Promise<ToolResult> {
     return new Promise((resolve) => {
         const platform = process.platform
@@ -259,7 +261,8 @@ function runCommand(
         )
 
         let settled = false
-        let timedOut = false
+        let stopped: 'timeout' | 'cancelled' | undefined
+        let termination: Promise<void> | undefined
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined
         let graceTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -296,8 +299,10 @@ function runCommand(
             settled = true
             if (timeoutTimer) clearTimeout(timeoutTimer)
             if (graceTimer) clearTimeout(graceTimer)
+            signal?.removeEventListener('abort', onAbort)
             activeChildren.delete(child)
-            resolve(result)
+            // On Windows the shell can close while taskkill is still processing descendants.
+            resolve(termination ? termination.then(() => result) : result)
         }
 
         const append = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
@@ -347,7 +352,8 @@ function runCommand(
             }
         }
 
-        const buildTimeoutResult = (): ToolResult => {
+        const stoppedResult = (): ToolResult => {
+            if (stopped === 'cancelled') return { output: CANCELLED, isError: true }
             const { stdoutText, stderrText } = buildStreams()
             const parts: string[] = []
             if (stdoutText) parts.push(stdoutText)
@@ -361,28 +367,22 @@ function runCommand(
             }
         }
 
-        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-            timeoutTimer = setTimeout(() => {
-                timedOut = true
-                // win32 先 taskkill 进程树再兜底 kill；POSIX 直接杀进程组
-                void terminateChild(child, platform)
-                // 宽限期：close 迟迟不来时强制销毁管道并结算，避免永久挂起
-                graceTimer = setTimeout(() => {
-                    if (settled) return
-                    try {
-                        child.stdout?.destroy()
-                    } catch {
-                        /* ignore */
-                    }
-                    try {
-                        child.stderr?.destroy()
-                    } catch {
-                        /* ignore */
-                    }
-                    finish(buildTimeoutResult())
-                }, TIMEOUT_GRACE_MS)
-            }, timeoutMs)
+        const stop = (reason: 'timeout' | 'cancelled'): void => {
+            if (settled || stopped) return
+            stopped = reason
+            // win32 先 taskkill 进程树再兜底 kill；POSIX 直接杀进程组
+            termination = terminateChild(child, platform)
+            // 宽限期：close 迟迟不来时强制销毁管道并结算，避免永久挂起
+            graceTimer = setTimeout(() => {
+                if (settled) return
+                child.stdout?.destroy()
+                child.stderr?.destroy()
+                finish(stoppedResult())
+            }, TIMEOUT_GRACE_MS)
         }
+        const onAbort = () => stop('cancelled')
+        signal?.addEventListener('abort', onAbort, { once: true })
+        timeoutTimer = setTimeout(() => stop('timeout'), timeoutMs)
 
         child.stdout?.on('data', (chunk: Buffer) => {
             append('stdout', chunk)
@@ -392,15 +392,15 @@ function runCommand(
         })
 
         child.on('error', (err: Error) => {
-            finish({
+            finish(stopped ? stoppedResult() : {
                 output: `bash failed: ${err.message}`,
                 isError: true,
             })
         })
 
         child.on('close', (code, signal) => {
-            if (timedOut) {
-                finish(buildTimeoutResult())
+            if (stopped) {
+                finish(stoppedResult())
                 return
             }
 
@@ -452,7 +452,8 @@ export const bashTool: ToolDefinition = {
     },
     isMutating: true,
 
-    async execute(input) {
+    async execute(input, context) {
+        if (context?.signal?.aborted) return { output: CANCELLED, isError: true }
         const command = String(input.command ?? '')
         if (!command) return { output: 'Error: command is required.', isError: true }
 
@@ -470,6 +471,6 @@ export const bashTool: ToolDefinition = {
                 ? rawTimeout
                 : DEFAULT_TIMEOUT_MS
 
-        return runCommand(command, timeout)
+        return runCommand(command, timeout, context?.signal)
     },
 }

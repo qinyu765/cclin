@@ -21,6 +21,7 @@ import type {
 // ─── 工具函数 ─────────────────────────────────────────────────────────────
 
 function statusColor(status?: ToolStatus): string {
+    if (status === TOOL_STATUS.CANCELLED) return 'gray'
     if (status === TOOL_STATUS.ERROR) return 'red'
     if (status === TOOL_STATUS.EXECUTING) return 'yellow'
     return 'green'
@@ -128,7 +129,7 @@ const StepCell = memo(function StepCell({
                         </Box>
                         <Box flexGrow={1}>
                             <Text>
-                                <Text color="gray">Used </Text>
+                                <Text color="gray">{step.toolStatus === TOOL_STATUS.CANCELLED ? 'Cancelled ' : 'Used '}</Text>
                                 <Text bold color="white">{act.tool}</Text>
                                 {param ? <Text color="gray"> ({param})</Text> : null}
                             </Text>

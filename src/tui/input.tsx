@@ -32,6 +32,7 @@ import { COMPLETION_CANDIDATES } from './commands.js'
 
 export type InputAreaProps = {
     busy: boolean
+    onCancel: () => void
     onSubmit: (value: string, attachments?: ImageAttachment[]) => void
     approvalPending?: boolean
     approvalText?: string
@@ -46,6 +47,7 @@ export type InputAreaProps = {
 export function InputArea({
     busy,
     onSubmit,
+    onCancel,
     approvalPending,
     approvalText,
     onApproval,
@@ -115,6 +117,11 @@ export function InputArea({
             ctrlCPendingRef.current = false
             setCtrlCHint(false)
             if (ctrlCTimerRef.current) clearTimeout(ctrlCTimerRef.current)
+        }
+
+        if (key.escape && (busy || approvalPending)) {
+            onCancel()
+            return
         }
 
         // 审批模式
@@ -452,7 +459,7 @@ function Footer({
     const helpText = ctrlCHint
         ? ''
         : approvalPending
-            ? 'y allow • n deny'
+            ? 'y allow • n deny • ESC cancel'
             : 'Enter send • Alt+Enter newline • Alt+V image • ↑↓ history • ESC clear'
 
     const timerColor = elapsed >= 30 ? 'red' : elapsed >= 15 ? 'yellow' : 'gray'
@@ -465,7 +472,7 @@ function Footer({
                     <Text color="yellow">Press Ctrl+C again to exit</Text>
                 ) : busy ? (
                     <Text color={timerColor}>
-                        Working... ({elapsed}s){timerSuffix}
+                        Working... ({elapsed}s){timerSuffix} • ESC cancel
                     </Text>
                 ) : (
                     <Text color="gray">{helpText}</Text>

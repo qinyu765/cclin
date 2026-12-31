@@ -47,7 +47,7 @@ import * as path from 'node:path'
 import type {
     AgentMiddleware,
     ApprovalRequest,
-    ApprovalDecision,
+    ApprovalHooks,
     UserContent,
 } from './types.js'
 
@@ -143,9 +143,9 @@ const spawnAgentTool = createSpawnAgentTool({
 })
 // 方案二：异步 Subagent 套件（spawn → send → wait → close）
 const subAgentManager = new SubAgentManager(
-    (messages, onChunk) => {
+    (messages, onChunk, signal) => {
         if (!subagentCallLLM) throw new Error('callLLM not initialized yet')
-        return subagentCallLLM(messages, onChunk)
+        return subagentCallLLM(messages, onChunk, signal)
     },
     childExecuteTool,
     childExecuteTools,
@@ -171,21 +171,17 @@ subagentCallLLM = callLLM
 // Session 通过 ref 延迟绑定，onSubmit 闭包引用 ref。
 
 let session: Session | null = null
-let requestApprovalFn: ((req: ApprovalRequest) => Promise<ApprovalDecision>) | null = null
+let requestApprovalFn: ApprovalHooks['requestApproval']
 let onAssistantChunkFn: ((step: number, chunk: string) => void) | null = null
 
+let active: { controller: AbortController; done: Promise<unknown> } | undefined
+const handleCancel = () => active?.controller.abort()
 
 const handleSubmit = async (content: UserContent) => {
-    if (!session) return
+    if (!session || active) return
 
     // 斜杠命令只在纯文本模式下处理
     const textInput = typeof content === 'string' ? content : ''
-
-    // /compact 命令
-    if (textInput === '/compact') {
-        await session.compactHistory('manual')
-        return
-    }
 
     // /approve 命令
     if (textInput.startsWith('/approve')) {
@@ -203,19 +199,32 @@ const handleSubmit = async (content: UserContent) => {
     }
 
     // 其他未处理的斜杠命令，不发给 LLM
-    if (textInput.startsWith('/')) {
+    if (textInput.startsWith('/') && textInput !== '/compact') {
         return
     }
 
-    await session.runTurn(content)
+    const controller = new AbortController()
+    const options = { signal: controller.signal }
+    const done = textInput === '/compact'
+        ? session.compactHistory('manual', options)
+        : session.runTurn(content, options)
+    active = { controller, done }
+    try {
+        await done
+    } finally {
+        active = undefined
+    }
 }
 
 let historySink: JsonlHistorySink | null = null
 
-const handleExit = () => {
+const handleExit = async () => {
+    handleCancel()
+    // Keep the sink open until the cancelled turn has written its final event.
+    await active?.done.catch(() => {})
+
     tokenCounter.dispose()
-    router.dispose().catch(() => { /* ignore */ })
-    historySink?.close().catch(() => { /* ignore */ })
+    await Promise.allSettled([router.dispose(), historySink?.close()])
 }
 
 const handleMiddlewareReady = (mw: AgentMiddleware) => {
@@ -227,9 +236,9 @@ const handleMiddlewareReady = (mw: AgentMiddleware) => {
 
     // Session 在中间件就绪后创建
     const approvalHooks = {
-        requestApproval: (req: ApprovalRequest) => {
+        requestApproval: (req: ApprovalRequest, signal?: AbortSignal) => {
             if (!requestApprovalFn) return Promise.resolve('deny' as const)
-            return requestApprovalFn(req)
+            return requestApprovalFn(req, signal)
         },
     }
 
@@ -250,7 +259,7 @@ const handleMiddlewareReady = (mw: AgentMiddleware) => {
     })
 }
 
-const handleApprovalReady = (fn: (req: ApprovalRequest) => Promise<ApprovalDecision>) => {
+const handleApprovalReady = (fn: NonNullable<ApprovalHooks['requestApproval']>) => {
     requestApprovalFn = fn
 }
 
@@ -268,6 +277,7 @@ const app = render(
         cwd: process.cwd(),
         onSubmit: handleSubmit,
         onExit: handleExit,
+        onCancel: handleCancel,
         onMiddlewareReady: handleMiddlewareReady,
         onApprovalReady: handleApprovalReady,
         onAssistantChunkReady: handleAssistantChunkReady,

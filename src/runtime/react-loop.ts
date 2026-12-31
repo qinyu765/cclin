@@ -12,7 +12,6 @@ import type {
     CallLLM,
     ChatMessage,
     LLMResponse,
-    ContentBlock,
     ParsedAssistant,
     AgentStepTrace,
     TurnResult,
@@ -26,6 +25,7 @@ import type {
     CompactResult,
     UserContent,
 } from '../types.js'
+import { CANCELLED, TOOL_CLEANUP_GRACE_MS, withAbort } from '../utils/abort.js'
 import { runHook, snapshotHistory } from './hooks.js'
 import type { HookRunnerMap } from './hooks.js'
 
@@ -130,6 +130,7 @@ function buildAssistantToolCalls(
 
 /** runTurn 的依赖注入参数。 */
 export type RunTurnDeps = {
+    signal?: AbortSignal
     /** 对话历史（会被就地修改）。 */
     history: ChatMessage[]
     /** LLM 调用函数。 */
@@ -145,7 +146,7 @@ export type RunTurnDeps = {
     /** 自动压缩阈值百分比。 */
     compactThreshold?: number
     /** 自动压缩回调（由 Session 注入）。 */
-    compactFn?: () => Promise<CompactResult>
+    compactFn?: (signal?: AbortSignal) => Promise<CompactResult>
     /** Hook 注册表（Phase 7）。 */
     hookRunners?: HookRunnerMap
     /** Session ID（供 Hook payload 使用）。 */
@@ -168,12 +169,18 @@ const defaultExecuteTool: ExecuteTool = async (
 
 /** 使用单工具执行函数串行降级为批量执行。 */
 function createDefaultExecuteTools(executeTool: ExecuteTool): ExecuteTools {
-    return async (actions: ToolAction[]): Promise<ToolExecutionResult> => {
+    return async (actions, signal) => {
         const results: ToolExecutionResult['results'] = []
         for (const action of actions) {
+            if (signal?.aborted) break
             const startedAt = Date.now()
             try {
-                const observation = await executeTool(action.name, action.input)
+                const observation = await withAbort(
+                    signal,
+                    () => executeTool(action.name, action.input, signal),
+                    TOOL_CLEANUP_GRACE_MS,
+                )
+                if (signal?.aborted) break
                 results.push({
                     actionId: action.id,
                     tool: action.name,
@@ -183,6 +190,7 @@ function createDefaultExecuteTools(executeTool: ExecuteTool): ExecuteTools {
                     durationMs: Date.now() - startedAt,
                 })
             } catch (err) {
+                if (signal?.aborted) break
                 results.push({
                     actionId: action.id,
                     tool: action.name,
@@ -217,7 +225,7 @@ export async function runTurn(
     input: UserContent,
     deps: RunTurnDeps,
 ): Promise<TurnResult> {
-    const { history, callLLM } = deps
+    const { history, callLLM, signal, compactFn, onAssistantChunk } = deps
     const executeTool = deps.executeTool ?? defaultExecuteTool
     const executeTools = deps.executeTools ?? createDefaultExecuteTools(executeTool)
     const { tokenCounter, contextWindow, compactThreshold } = deps
@@ -235,7 +243,8 @@ export async function runTurn(
     }
 
     // 1. 将用户输入追加到历史
-    history.push({ role: 'user', content: input })
+    const userAdded = !signal?.aborted
+    if (userAdded) history.push({ role: 'user', content: input })
 
     // 用于 Hook payload 的文本摘要（多模态时用 [multimodal image]）
     const inputText = typeof input === 'string' ? input : '[multimodal image]'
@@ -252,6 +261,7 @@ export async function runTurn(
 
     // 2. ReAct 主循环
     for (let step = 0; step < MAX_STEPS; step++) {
+        if (signal?.aborted) break
         // Phase 6：在调用 LLM 前检测 token 使用量
         if (tokenCounter && contextWindow && compactThreshold) {
             const currentTokens = tokenCounter.countMessages(history)
@@ -272,8 +282,15 @@ export async function runTurn(
             }
 
             // Phase 6：超阈值自动压缩
-            if (currentTokens >= thresholdTokens && deps.compactFn) {
-                await deps.compactFn()
+            if (currentTokens >= thresholdTokens && compactFn) {
+                if (signal?.aborted) break
+                try {
+                    await compactFn(signal)
+                    if (signal?.aborted) break
+                } catch (err) {
+                    if (signal?.aborted) break
+                    throw err
+                }
             }
         }
 
@@ -283,18 +300,22 @@ export async function runTurn(
         let succeeded = false
 
         for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            if (signal?.aborted) break
             try {
-                const llmResult = await callLLM(
+                const llmResult = await withAbort(signal, () => callLLM(
                     history,
-                    deps.onAssistantChunk
-                        ? (chunk) => deps.onAssistantChunk!(step, chunk)
+                    onAssistantChunk
+                        ? (chunk) => { if (!signal?.aborted) onAssistantChunk(step, chunk) }
                         : undefined,
-                )
+                    signal,
+                ))
+                if (signal?.aborted) break
                 normalized = normalizeLLMResponse(llmResult)
                 succeeded = true
                 break
             } catch (err) {
-                const rawMsg = (err as Error).message
+                if (signal?.aborted) break
+                const rawMsg = err instanceof Error ? err.message : String(err)
                 const isTimeout = rawMsg.includes('timeout') || rawMsg.includes('aborted') || rawMsg.includes('stalled')
 
                 if (!isTimeout || attempt === MAX_RETRIES) {
@@ -310,8 +331,8 @@ export async function runTurn(
                 }
 
                 // Timeout but retries remain — notify user and retry
-                if (deps.onAssistantChunk) {
-                    deps.onAssistantChunk(step, `\n⏱ Timeout, retrying (${attempt}/${MAX_RETRIES})...\n`)
+                if (onAssistantChunk) {
+                    onAssistantChunk(step, `\n⏱ Timeout, retrying (${attempt}/${MAX_RETRIES})...\n`)
                 }
             }
         }
@@ -368,6 +389,7 @@ export async function runTurn(
                 input: block.input,
             }))
             for (const block of toolUseBlocks) {
+                if (signal?.aborted) break
                 // Phase 7：发射 onAction Hook（替代硬编码 console.log）
                 if (hookRunners) {
                     await runHook(hookRunners, 'onAction', {
@@ -381,38 +403,30 @@ export async function runTurn(
                 }
             }
 
-            let executionResult: ToolExecutionResult
+            let executionResult: ToolExecutionResult | undefined
+            let executionError: string | undefined
             try {
-                executionResult = await executeTools(actions)
+                // The batch owns cancellation so already completed actions keep their results.
+                if (!signal?.aborted) executionResult = await executeTools(actions, signal)
             } catch (err) {
-                const observation = `Tool execution error: ${(err as Error).message}`
-                executionResult = {
-                    results: actions.map((action) => ({
-                        actionId: action.id,
-                        tool: action.name,
-                        status: 'execution_failed',
-                        success: false,
-                        observation,
-                        durationMs: 0,
-                    })),
-                    combinedObservation: observation,
-                    hasRejection: false,
+                if (!signal?.aborted) {
+                    executionError = `Tool execution error: ${err instanceof Error ? err.message : String(err)}`
                 }
             }
 
             const resultById = new Map(
-                executionResult.results.map((result) => [result.actionId, result]),
+                executionResult?.results.map((result) => [result.actionId, result]),
             )
             const observations: string[] = []
 
+            // Once tool_calls are in history, finish the entire batch even on abort.
             for (const block of toolUseBlocks) {
-                const result = resultById.get(block.id)
-                const observation = result?.observation
-                    ?? (
-                        executionResult.hasRejection
-                            ? `Skipped: "${block.name}" was not executed because a previous tool call was denied.`
-                            : `Skipped: "${block.name}" did not return an execution result.`
-                    )
+                const observation = resultById.get(block.id)?.observation
+                    ?? executionError
+                    ?? (signal?.aborted ? CANCELLED : undefined)
+                    ?? (executionResult?.hasRejection
+                        ? `Skipped: "${block.name}" was not executed because a previous tool call was denied.`
+                        : `Skipped: "${block.name}" did not return an execution result.`)
 
                 observations.push(observation)
 
@@ -425,7 +439,7 @@ export async function runTurn(
                 })
 
                 // Phase 7：发射 onObservation Hook
-                if (hookRunners) {
+                if (hookRunners && !signal?.aborted) {
                     await runHook(hookRunners, 'onObservation', {
                         sessionId,
                         turn: turnIndex,
@@ -448,18 +462,6 @@ export async function runTurn(
         if (parsed.final) {
             // ── 最终回答 ──
             finalText = parsed.final
-
-            // Phase 7：发射 onFinal Hook
-            if (hookRunners) {
-                await runHook(hookRunners, 'onFinal', {
-                    sessionId,
-                    turn: turnIndex,
-                    finalText,
-                    status: 'ok',
-                    steps,
-                    turnUsage,
-                })
-            }
             break
         }
 
@@ -469,11 +471,23 @@ export async function runTurn(
         break
     }
 
-    // 超过最大步骤数保护
-    if (!finalText && status === 'ok') {
+    if (signal?.aborted) {
+        status = 'cancelled'
+        finalText = CANCELLED
+        // Close the turn after any tool responses, before the next user message.
+        if (userAdded && history.at(-1)?.role !== 'assistant') {
+            history.push({ role: 'assistant', content: CANCELLED })
+        }
+    } else if (!finalText && status === 'ok') {
         status = 'error'
         errorMessage = `Exceeded max steps (${MAX_STEPS}).`
         finalText = 'I reached the maximum number of steps. Please try a simpler request.'
+    }
+
+    if (hookRunners) {
+        await runHook(hookRunners, 'onFinal', {
+            sessionId, turn: turnIndex, finalText, status, steps, turnUsage,
+        })
     }
 
     // Turn 结束，清理本轮授权

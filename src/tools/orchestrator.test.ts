@@ -5,7 +5,8 @@
  *        output truncation, parseToolInput, createExecuteTool
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { getEventListeners } from 'node:events'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { ToolOrchestrator } from './orchestrator.js'
 import { ApprovalManager } from './approval.js'
 import type { ToolDefinition, ToolAction, ToolQueryable } from '../types.js'
@@ -256,5 +257,86 @@ describe('ToolOrchestrator', () => {
             orchestrator.dispose()
             expect(spy).toHaveBeenCalledOnce()
         })
+    })
+})
+
+describe('ToolOrchestrator cancellation', () => {
+    afterEach(() => { vi.useRealTimers() })
+
+    it('waits for cooperative cleanup and clears the fallback timer', async () => {
+        vi.useFakeTimers()
+        const controller = new AbortController()
+        const tool = makeTool('bash', true)
+        const gate = deferred()
+        vi.mocked(tool.execute).mockImplementation(async () => {
+            await gate.promise
+            return { output: 'late' }
+        })
+        const orchestrator = new ToolOrchestrator(makeRegistry([tool]), new ApprovalManager({ policy: 'auto' }))
+        const settled = vi.fn()
+        const running = orchestrator.executeAction(makeAction('bash'), { signal: controller.signal })
+        void running.then(settled)
+        controller.abort()
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(settled).not.toHaveBeenCalled()
+        gate.resolve()
+        expect((await running).status).toBe('cancelled')
+        expect(vi.getTimerCount()).toBe(0)
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+    })
+
+    it('releases an unanswered approval and ignores late consent', async () => {
+        const controller = new AbortController()
+        const tool = makeTool('write_file', true)
+        const manager = new ApprovalManager({ policy: 'session' })
+        const record = vi.spyOn(manager, 'recordDecision')
+        const orchestrator = new ToolOrchestrator(makeRegistry([tool]), manager)
+        const gate = deferred()
+        const requestApproval = vi.fn(async () => {
+            await gate.promise
+            return 'approve' as const
+        })
+        const run = orchestrator.createExecuteTools({ requestApproval })
+        const pending = run([makeAction('write_file'), makeAction('write_file')], controller.signal)
+        expect(requestApproval).toHaveBeenCalledExactlyOnceWith(expect.any(Object), controller.signal)
+        controller.abort()
+        const result = await pending
+        expect(result.results).toMatchObject([{ status: 'cancelled', success: false }])
+        gate.resolve()
+        await gate.promise
+        expect(record).not.toHaveBeenCalled()
+        expect(tool.execute).not.toHaveBeenCalled()
+    })
+
+    it('bounds cleanup for unresponsive parallel tools and skips any not yet started', async () => {
+        vi.useFakeTimers()
+        const controller = new AbortController()
+        const read = makeTool('read_file', false)
+        const list = makeTool('list_directory', false)
+        vi.mocked(read.execute).mockImplementation(() => new Promise(() => {}))
+        vi.mocked(list.execute).mockImplementation(async () => {
+            controller.abort()
+            return { output: 'late' }
+        })
+        const orchestrator = new ToolOrchestrator(makeRegistry([read, list]), new ApprovalManager())
+        const pending = orchestrator.executeActions([
+            makeAction('read_file'), makeAction('list_directory'), makeAction('read_file'),
+        ], { signal: controller.signal })
+        await vi.advanceTimersByTimeAsync(1_500)
+        const result = await pending
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+        expect(read.execute).toHaveBeenCalledExactlyOnceWith({}, { signal: controller.signal })
+        expect(list.execute).toHaveBeenCalledExactlyOnceWith({}, { signal: controller.signal })
+        expect(result.results.map(r => r.status)).toEqual(['cancelled', 'cancelled', 'cancelled'])
+    })
+
+    it('skips a pre-aborted single tool without asking for approval', async () => {
+        const tool = makeTool('write_file', true)
+        const requestApproval = vi.fn()
+        const run = new ToolOrchestrator(makeRegistry([tool]), new ApprovalManager())
+            .createExecuteTool({ requestApproval })
+        expect(await run('write_file', {}, AbortSignal.abort())).toMatch(/cancelled/i)
+        expect(requestApproval).not.toHaveBeenCalled()
+        expect(tool.execute).not.toHaveBeenCalled()
     })
 })

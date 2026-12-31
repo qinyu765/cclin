@@ -76,7 +76,6 @@ function createEmptyTurn(
 }
 
 function ensureStep(steps: StepView[], step: number): StepView[] {
-    if (steps.length > step) return steps
     const next = steps.slice()
     while (next.length <= step) {
         next.push({ index: next.length, assistantText: '' })
@@ -108,6 +107,11 @@ export function chatTimelineReducer(
     state: ChatTimelineState,
     action: ChatTimelineAction,
 ): ChatTimelineState {
+    if ('turn' in action && action.type !== 'turn_start'
+        && state.turns.some(t => t.index === action.turn && t.status === 'cancelled')) {
+        return state
+    }
+
     switch (action.type) {
         case 'append_system_message': {
             const sequence = state.sequence + 1
@@ -190,6 +194,12 @@ export function chatTimelineReducer(
         case 'turn_final': {
             const u = upsertTurn(state, action.turn, (tv) => ({
                 ...tv,
+                steps: action.status === 'cancelled' ? tv.steps.map(step => {
+                    if (step.toolStatus === TOOL_STATUS.EXECUTING || step.toolStatus === TOOL_STATUS.PENDING) {
+                        return { ...step, assistantText: '', toolStatus: TOOL_STATUS.CANCELLED }
+                    }
+                    return step.toolStatus ? step : { ...step, assistantText: '' }
+                }) : tv.steps,
                 finalText: action.finalText,
                 status: action.status,
                 errorMessage: action.errorMessage,

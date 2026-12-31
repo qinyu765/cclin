@@ -18,7 +18,8 @@ import type {
     ContentBlock,
     LLMResponse,
 } from '../types.js'
-import { registerProvider } from './provider.js'
+import { withAbort } from '../utils/abort.js'
+import { registerProvider, withRequestSignal } from './provider.js'
 import type { LLMProvider, ProviderConfig } from './provider.js'
 
 // ─── 消息格式转换 ─────────────────────────────────────────────────────────────
@@ -104,16 +105,18 @@ function toAnthropicMessages(
         }
 
         if (msg.role === 'tool') {
-            result.push({
-                role: 'user',
-                content: [
-                    {
-                        type: 'tool_result',
-                        tool_use_id: msg.tool_call_id,
-                        content: msg.content,
-                    },
-                ],
-            })
+            const block: Anthropic.ToolResultBlockParam = {
+                type: 'tool_result',
+                tool_use_id: msg.tool_call_id,
+                content: msg.content,
+            }
+            const previous = result.at(-1)
+            if (previous?.role === 'user' && Array.isArray(previous.content)
+                && previous.content[0]?.type === 'tool_result') {
+                previous.content.push(block)
+            } else {
+                result.push({ role: 'user', content: [block] })
+            }
         }
     }
 
@@ -146,7 +149,7 @@ function createAnthropicCallLLM(config: ProviderConfig): CallLLM {
 
     const anthropicTools = toAnthropicTools(config.tools)
 
-    return async (messages, onChunk?) => {
+    return withRequestSignal(async (messages, onChunk, signal) => {
         const systemPrompt = extractSystemPrompt(messages)
         const anthropicMessages = toAnthropicMessages(messages)
 
@@ -160,15 +163,21 @@ function createAnthropicCallLLM(config: ProviderConfig): CallLLM {
 
         // ─── 流式模式 ─────────────────────────────────────────
         if (onChunk) {
-            const stream = client.messages.stream(requestParams)
+            const stream = client.messages.stream(requestParams, { signal })
             let textContent = ''
-
-            stream.on('text', (text) => {
+            const onText = (text: string) => {
+                if (signal?.aborted) return
                 textContent += text
                 onChunk(text)
-            })
-
-            const finalMessage = await stream.finalMessage()
+            }
+            stream.on('text', onText)
+            let finalMessage
+            try {
+                finalMessage = await withAbort(signal, () => stream.finalMessage())
+            } finally {
+                stream.off('text', onText)
+                if (signal?.aborted) stream.abort()
+            }
 
             const content: ContentBlock[] = []
             for (const block of finalMessage.content) {
@@ -202,10 +211,10 @@ function createAnthropicCallLLM(config: ProviderConfig): CallLLM {
         }
 
         // ─── 非流式模式 ───────────────────────────────────────
-        const response = await client.messages.create({
+        const response = await withAbort(signal, () => client.messages.create({
             ...requestParams,
             stream: false,
-        })
+        }, { signal }))
 
         const content: ContentBlock[] = []
         for (const block of response.content) {
@@ -233,7 +242,7 @@ function createAnthropicCallLLM(config: ProviderConfig): CallLLM {
                     response.usage.output_tokens,
             },
         } satisfies LLMResponse
-    }
+    })
 }
 
 // ─── Anthropic Provider ───────────────────────────────────────────────────

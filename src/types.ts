@@ -110,11 +110,12 @@ export type LLMResponse = {
  * LLM 调用函数签名。
  *
  * 接收对话历史，返回结构化响应。
- * `onChunk` 保留用于后续流式支持。
+ * `onChunk` 处理流式文本，`signal` 可中断请求。
  */
 export type CallLLM = (
     messages: ChatMessage[],
     onChunk?: (chunk: string) => void,
+    signal?: AbortSignal,
 ) => Promise<LLMResponse>
 
 // ─── Phase 2: ReAct 循环类型 ────────────────────────────────────────────────
@@ -186,6 +187,7 @@ export type TurnResult = {
 export type ExecuteTool = (
     toolName: string,
     toolInput: unknown,
+    signal?: AbortSignal,
 ) => Promise<string>
 
 // ─── Phase 3: 工具系统类型 ──────────────────────────────────────────────────
@@ -230,7 +232,7 @@ export type ToolDefinition = {
     /** 是否会修改外部状态（文件、进程等）。 */
     isMutating: boolean
     /** 执行工具。 */
-    execute: (input: Record<string, unknown>) => Promise<ToolResult>
+    execute: (input: Record<string, unknown>, context?: { signal?: AbortSignal }) => Promise<ToolResult>
 }
 
 // ─── Phase 4: 审批 & 工具编排类型 ──────────────────────────────────────────────
@@ -262,8 +264,9 @@ export type ApprovalRequest = {
 
 /** 审批回调钩子。 */
 export type ApprovalHooks = {
+    signal?: AbortSignal
     /** 请求用户审批，返回用户决定。 */
-    requestApproval?: (request: ApprovalRequest) => Promise<ApprovalDecision>
+    requestApproval?: (request: ApprovalRequest, signal?: AbortSignal) => Promise<ApprovalDecision>
 }
 
 /** 工具调用请求。 */
@@ -276,6 +279,7 @@ export type ToolAction = {
 /** 单个工具执行状态。 */
 export type ToolActionStatus =
     | 'success'
+    | 'cancelled'
     | 'approval_denied'
     | 'tool_not_found'
     | 'input_invalid'
@@ -306,6 +310,7 @@ export type ToolExecutionResult = {
  */
 export type ExecuteTools = (
     actions: ToolAction[],
+    signal?: AbortSignal,
 ) => Promise<ToolExecutionResult>
 
 // ─── Phase 6: 上下文压缩类型 ────────────────────────────────────────────────
@@ -326,7 +331,7 @@ export type TokenCounter = {
 export type CompactReason = 'auto' | 'manual'
 
 /** 压缩结果状态。 */
-export type CompactStatus = 'success' | 'skipped' | 'failed'
+export type CompactStatus = 'success' | 'skipped' | 'failed' | 'cancelled'
 
 /** 压缩执行结果。 */
 export type CompactResult = {

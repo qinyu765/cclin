@@ -16,6 +16,7 @@ import type {
     ExecuteTool,
     ExecuteTools,
     ApprovalHooks,
+    ApprovalDecision,
     ApprovalRequest,
     ToolAction,
     ToolActionResult,
@@ -23,6 +24,7 @@ import type {
     ToolExecutionResult,
     ToolQueryable,
 } from '../types.js'
+import { CANCELLED, TOOL_CLEANUP_GRACE_MS, withAbort } from '../utils/abort.js'
 import type { ApprovalManager } from './approval.js'
 
 /** 工具输出最大字符数（超过则截断）。 */
@@ -154,8 +156,18 @@ export class ToolOrchestrator {
     async executeAction(
         action: ToolAction,
         hooks?: ApprovalHooks,
+        signal = hooks?.signal,
     ): Promise<ToolActionResult> {
         const startedAt = Date.now()
+        const cancelled = (): ToolActionResult => ({
+            actionId: action.id,
+            tool: action.name,
+            status: 'cancelled',
+            success: false,
+            observation: CANCELLED,
+            durationMs: Date.now() - startedAt,
+        })
+        if (signal?.aborted) return cancelled()
 
         // 1. 工具查找
         const tool = this.registry.get(action.name)
@@ -186,9 +198,17 @@ export class ToolOrchestrator {
             }
 
             // 调用 UI 审批回调
-            const decision = hooks?.requestApproval
-                ? await hooks.requestApproval(request)
-                : 'deny'
+            const requestApproval = hooks?.requestApproval
+            let decision: ApprovalDecision
+            try {
+                decision = requestApproval
+                    ? await withAbort(signal, () => requestApproval(request, signal))
+                    : 'deny'
+            } catch (err) {
+                if (signal?.aborted) return cancelled()
+                throw err
+            }
+            if (signal?.aborted) return cancelled()
 
             this.approvalManager.recordDecision(
                 check.fingerprint,
@@ -214,7 +234,12 @@ export class ToolOrchestrator {
 
         // 4. 执行工具
         try {
-            const result = await tool.execute(parsedInput)
+            const result = await withAbort(
+                signal,
+                () => tool.execute(parsedInput, { signal }),
+                TOOL_CLEANUP_GRACE_MS,
+            )
+            if (signal?.aborted) return cancelled()
 
             // 5. 结果截断
             const output = truncateOutput(
@@ -231,6 +256,7 @@ export class ToolOrchestrator {
                 durationMs: Date.now() - startedAt,
             }
         } catch (err) {
+            if (signal?.aborted) return cancelled()
             return {
                 actionId: action.id,
                 tool: action.name,
@@ -255,11 +281,12 @@ export class ToolOrchestrator {
     async executeActions(
         actions: ToolAction[],
         hooks?: ApprovalHooks,
+        signal = hooks?.signal,
     ): Promise<ToolExecutionResult> {
         if (shouldParallelize(actions, this.registry)) {
             // ─── 并行执行 ────────────────────────────────────────────────
             const results = await Promise.all(
-                actions.map(action => this.executeAction(action, hooks))
+                actions.map(action => this.executeAction(action, hooks, signal))
             )
 
             const hasRejection = results.some(r => r.status === 'approval_denied')
@@ -274,11 +301,11 @@ export class ToolOrchestrator {
         const results: ToolActionResult[] = []
 
         for (const action of actions) {
-            const result = await this.executeAction(action, hooks)
+            const result = await this.executeAction(action, hooks, signal)
             results.push(result)
 
             // 如果被拒绝，停止后续执行
-            if (result.status === 'approval_denied') break
+            if (signal?.aborted || result.status === 'approval_denied') break
         }
 
         const hasRejection = results.some(
@@ -300,13 +327,14 @@ export class ToolOrchestrator {
         return async (
             toolName: string,
             toolInput: unknown,
+            signal?: AbortSignal,
         ): Promise<string> => {
             const action: ToolAction = {
                 id: `${toolName}:${Date.now()}`,
                 name: toolName,
                 input: toolInput,
             }
-            const result = await this.executeAction(action, hooks)
+            const result = await this.executeAction(action, hooks, signal)
             return result.observation
         }
     }
@@ -318,9 +346,7 @@ export class ToolOrchestrator {
      * 并复用 executeActions() 的安全并行 / 串行策略。
      */
     createExecuteTools(hooks?: ApprovalHooks): ExecuteTools {
-        return async (actions: ToolAction[]): Promise<ToolExecutionResult> => {
-            return this.executeActions(actions, hooks)
-        }
+        return (actions, signal) => this.executeActions(actions, hooks, signal)
     }
 
     /** 清除 once 级别授权（Turn 结束时调用）。 */

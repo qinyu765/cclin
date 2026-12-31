@@ -10,10 +10,8 @@
  *   - GeminiProvider（Google Generative AI SDK）
  */
 
-import type {
-    CallLLM,
-    ChatMessage,
-} from '../types.js'
+import type { CallLLM } from '../types.js'
+import { withRequestController } from '../utils/abort.js'
 import type { LLMProviderType } from '../config/types.js'
 
 // ─── Provider Interface ───────────────────────────────────────────────────
@@ -45,6 +43,15 @@ export interface LLMProvider {
 
     /** 创建绑定配置的 CallLLM 函数 */
     createCallLLM(config: ProviderConfig): CallLLM
+}
+
+/**
+ * Some SDKs attach anonymous fetch listeners for the lifetime of their signal.
+ * Scope them to a single request so repeated steps cannot retain earlier requests.
+ */
+export function withRequestSignal(call: CallLLM): CallLLM {
+    return (messages, onChunk, parent) =>
+        withRequestController(parent, signal => call(messages, onChunk, signal))
 }
 
 // ─── Provider Registry ───────────────────────────────────────────────────

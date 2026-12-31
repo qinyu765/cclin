@@ -11,6 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { CANCELLED, withAbort } from '../utils/abort.js'
 import { runTurn } from './react-loop.js'
 import {
     CONTEXT_COMPACTION_SYSTEM_PROMPT,
@@ -152,7 +153,7 @@ export class Session {
      * 委托给 react-loop.ts 的 runTurn()，传入当前 history。
      * history 会被 runTurn() 就地修改（追加用户/助手/工具消息）。
      */
-    async runTurn(input: UserContent): Promise<TurnResult> {
+    async runTurn(input: UserContent, options?: { signal?: AbortSignal }): Promise<TurnResult> {
         this.turnIndex += 1
 
         // 写入 turn_start 事件（content 序列化为字符串记录）
@@ -175,7 +176,8 @@ export class Session {
             tokenCounter: this.tokenCounter,
             contextWindow: this.contextWindow,
             compactThreshold: this.compactThreshold,
-            compactFn: () => this.compactHistory('auto'),
+            signal: options?.signal,
+            compactFn: signal => this.compactHistory('auto', { signal }),
             hookRunners: this.hookRunners,
             sessionId: this.id,
             turnIndex: this.turnIndex,
@@ -235,21 +237,21 @@ export class Session {
      */
     async compactHistory(
         reason: CompactReason = 'manual',
+        options?: { signal?: AbortSignal },
     ): Promise<CompactResult> {
+        const signal = options?.signal
         const thresholdTokens = Math.floor(
             this.contextWindow * (this.compactThreshold / 100),
         )
 
-        // 无 tokenCounter 时跳过
-        if (!this.tokenCounter) {
-            const result: CompactResult = {
-                reason,
-                status: 'skipped',
-                beforeTokens: 0,
-                afterTokens: 0,
-                thresholdTokens,
-                reductionPercent: 0,
-                errorMessage: 'No tokenCounter configured',
+        const beforeTokens = this.tokenCounter?.countMessages(this.history) ?? 0
+        const unchanged = async (
+            status: 'skipped' | 'failed' | 'cancelled',
+            errorMessage?: string,
+        ): Promise<CompactResult> => {
+            const result = {
+                reason, status, beforeTokens, afterTokens: beforeTokens,
+                thresholdTokens, reductionPercent: 0, errorMessage,
             }
             await runHook(this.hookRunners, 'onContextCompacted', {
                 sessionId: this.id,
@@ -258,38 +260,22 @@ export class Session {
             })
             return result
         }
+        if (signal?.aborted) return unchanged('cancelled', CANCELLED)
+        if (!this.tokenCounter) return unchanged('skipped', 'No tokenCounter configured')
 
-        const beforeTokens = this.tokenCounter.countMessages(this.history)
         const systemMessage =
             this.history[0]?.role === 'system' ? this.history[0] : undefined
         const historyWithoutSystem = systemMessage
             ? this.history.slice(1)
             : this.history.slice()
 
-        // 无可压缩内容时跳过
-        if (!historyWithoutSystem.length) {
-            const result: CompactResult = {
-                reason,
-                status: 'skipped',
-                beforeTokens,
-                afterTokens: beforeTokens,
-                thresholdTokens,
-                reductionPercent: 0,
-            }
-            await runHook(this.hookRunners, 'onContextCompacted', {
-                sessionId: this.id,
-                turn: this.turnIndex,
-                ...result,
-            })
-            return result
-        }
+        if (!historyWithoutSystem.length) return unchanged('skipped')
 
         try {
-            // 调用 LLM 生成摘要
-            const response = await this.callLLM([
+            const response = await withAbort(signal, () => this.callLLM([
                 { role: 'system', content: CONTEXT_COMPACTION_SYSTEM_PROMPT },
                 { role: 'user', content: buildCompactionUserPrompt(historyWithoutSystem) },
-            ])
+            ], undefined, signal))
 
             // 提取摘要文本
             const summaryText = response.content
@@ -309,6 +295,7 @@ export class Session {
             )
             const afterTokens =
                 this.tokenCounter.countMessages(compactedHistory)
+            if (signal?.aborted) return unchanged('cancelled', CANCELLED)
             this.history.splice(
                 0,
                 this.history.length,
@@ -349,21 +336,8 @@ export class Session {
                 summary: summaryText,
             }
         } catch (err) {
-            const result: CompactResult = {
-                reason,
-                status: 'failed',
-                beforeTokens,
-                afterTokens: beforeTokens,
-                thresholdTokens,
-                reductionPercent: 0,
-                errorMessage: (err as Error).message,
-            }
-            await runHook(this.hookRunners, 'onContextCompacted', {
-                sessionId: this.id,
-                turn: this.turnIndex,
-                ...result,
-            })
-            return result
+            if (signal?.aborted) return unchanged('cancelled', CANCELLED)
+            return unchanged('failed', err instanceof Error ? err.message : String(err))
         }
     }
 

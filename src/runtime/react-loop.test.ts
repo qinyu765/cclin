@@ -10,7 +10,7 @@ import {
     normalizeLLMResponse,
     runTurn,
 } from './react-loop.js'
-import type { ChatMessage, LLMResponse, ToolAction } from '../types.js'
+import type { CallLLM, ChatMessage, LLMResponse, ToolAction } from '../types.js'
 
 describe('parseLLMResponse', () => {
     it('should return direct answer for pure text response', () => {
@@ -215,6 +215,101 @@ describe('runTurn tool execution', () => {
         expect(executeTool.mock.calls.map((call) => call[0])).toEqual([
             'read_file',
             'list_directory',
+        ])
+    })
+})
+
+describe('runTurn cancellation', () => {
+    it('does not start the LLM or change history for a pre-aborted turn', async () => {
+        const callLLM = vi.fn()
+        const clearApprovalsFn = vi.fn()
+        const history: ChatMessage[] = []
+        const result = await runTurn('stop', {
+            history, callLLM, clearApprovalsFn, signal: AbortSignal.abort(),
+        })
+        expect(result.status).toBe('cancelled')
+        expect(history).toEqual([])
+        expect(callLLM).not.toHaveBeenCalled()
+        expect(clearApprovalsFn).toHaveBeenCalledOnce()
+    })
+
+    it('stops streaming without retrying or forwarding late output', async () => {
+        const controller = new AbortController()
+        const history: ChatMessage[] = []
+        const onAssistantChunk = vi.fn()
+        const callLLM = vi.fn<CallLLM>(async (_, chunk) => {
+            chunk?.('first')
+            controller.abort()
+            chunk?.('late')
+            throw new Error('request aborted due to timeout')
+        })
+        const result = await runTurn('stop', {
+            history, callLLM, onAssistantChunk, signal: controller.signal,
+        })
+        expect(result.status).toBe('cancelled')
+        expect(callLLM).toHaveBeenCalledOnce()
+        expect(callLLM.mock.calls[0][2]).toBe(controller.signal)
+        expect(onAssistantChunk.mock.calls).toEqual([[0, 'first']])
+        expect(history).toEqual([
+            { role: 'user', content: 'stop' },
+            { role: 'assistant', content: 'Cancelled by user.' },
+        ])
+    })
+
+    it('still retries a timeout while the signal is live', async () => {
+        const callLLM = vi.fn().mockRejectedValue(new Error('stream idle timeout'))
+        const result = await runTurn('retry', {
+            history: [], callLLM, signal: new AbortController().signal,
+        })
+        expect(result.status).toBe('error')
+        expect(callLLM).toHaveBeenCalledTimes(3)
+    })
+
+    it('preserves earlier fallback results when a later tool rejects after abort', async () => {
+        const controller = new AbortController()
+        const history: ChatMessage[] = []
+        const executeTool = vi.fn()
+            .mockResolvedValueOnce('written')
+            .mockImplementationOnce(async () => {
+                controller.abort()
+                throw new Error('aborted')
+            })
+        await runTurn('edit', {
+            history, executeTool, signal: controller.signal,
+            callLLM: async () => ({
+                stop_reason: 'tool_use',
+                content: ['a', 'b', 'c'].map(id => ({ type: 'tool_use', id, name: 'write_file', input: {} })),
+            }),
+        })
+        expect(executeTool).toHaveBeenCalledTimes(2)
+        expect(history.slice(2)).toMatchObject([
+            { role: 'tool', tool_call_id: 'a', content: 'written' },
+            { role: 'tool', tool_call_id: 'b', content: 'Cancelled by user.' },
+            { role: 'tool', tool_call_id: 'c', content: 'Cancelled by user.' },
+            { role: 'assistant', content: 'Cancelled by user.' },
+        ])
+    })
+
+    it('pairs all calls if aborted inside the first single-tool fallback', async () => {
+        const controller = new AbortController()
+        const history: ChatMessage[] = []
+        const executeTool = vi.fn(async () => {
+            controller.abort()
+            return 'late result'
+        })
+        const result = await runTurn('tools', {
+            history, executeTool, signal: controller.signal,
+            callLLM: async () => ({
+                stop_reason: 'tool_use',
+                content: ['a', 'b'].map(id => ({ type: 'tool_use', id, name: 'read_file', input: {} })),
+            }),
+        })
+        expect(result.status).toBe('cancelled')
+        expect(executeTool).toHaveBeenCalledExactlyOnceWith('read_file', {}, controller.signal)
+        expect(history.slice(2)).toMatchObject([
+            { role: 'tool', tool_call_id: 'a', content: 'Cancelled by user.' },
+            { role: 'tool', tool_call_id: 'b', content: 'Cancelled by user.' },
+            { role: 'assistant', content: 'Cancelled by user.' },
         ])
     })
 })

@@ -12,6 +12,7 @@ export const TOOL_STATUS = {
     EXECUTING: 'executing',
     SUCCESS: 'success',
     ERROR: 'error',
+    CANCELLED: 'cancelled',
 } as const
 
 export type ToolStatus = (typeof TOOL_STATUS)[keyof typeof TOOL_STATUS]

@@ -18,7 +18,9 @@ import {
     resolveModelProfile,
     buildChatCompletionRequest,
 } from '../runtime/model-profile.js'
-import { registerProvider } from './provider.js'
+import { withAbort } from '../utils/abort.js'
+import { readStream } from './stream.js'
+import { registerProvider, withRequestSignal } from './provider.js'
 import type { LLMProvider, ProviderConfig } from './provider.js'
 
 // ─── 配置 ─────────────────────────────────────────────────────────────────────
@@ -135,7 +137,7 @@ export function createCallLLM(config: LLMClientConfig): CallLLM {
         maxRetries: 1,  // fail fast
     })
 
-    return async (messages, onChunk?) => {
+    return withRequestSignal(async (messages, onChunk, signal) => {
         // 1. 转换消息格式
         const openAIMessages = messages.map(toOpenAIMessage)
 
@@ -153,15 +155,10 @@ export function createCallLLM(config: LLMClientConfig): CallLLM {
             const IDLE_TIMEOUT_MS = 60_000
             const STALL_TIMEOUT_MS = 120_000 // no meaningful content for 2 min → stalled
 
-            let stream
-            try {
-                stream = await client.chat.completions.create({
-                    ...requestParams,
-                    stream: true,
-                })
-            } catch (err) {
-                throw err
-            }
+            const stream = await withAbort(signal, () => client.chat.completions.create({
+                ...requestParams,
+                stream: true,
+            }, { signal }))
 
             let textContent = ''
             let reasoningContent = ''
@@ -172,37 +169,8 @@ export function createCallLLM(config: LLMClientConfig): CallLLM {
             let completionTokens = 0
             let totalTokens = 0
 
-            // Use manual async iterator + Promise.race for reliable idle timeout
-            const iterator = stream[Symbol.asyncIterator]()
             let lastMeaningfulAt = Date.now()
-
-            let done = false
-            while (!done) {
-                let timer: ReturnType<typeof setTimeout> | undefined
-                const timeoutPromise = new Promise<never>((_, reject) => {
-                    timer = setTimeout(() => reject(new Error('LLM Stream idle timeout (>60s)')), IDLE_TIMEOUT_MS)
-                })
-
-                let result: IteratorResult<any>
-                try {
-                    result = await Promise.race([
-                        iterator.next(),
-                        timeoutPromise,
-                    ])
-                } catch (err) {
-                    // Timeout or other error — try to close the stream
-                    try { await iterator.return?.() } catch { /* ignore */ }
-                    throw err
-                } finally {
-                    if (timer) clearTimeout(timer)
-                }
-
-                if (result.done) {
-                    done = true
-                    break
-                }
-
-                const chunk = result.value
+            for await (const chunk of readStream(stream, signal, IDLE_TIMEOUT_MS)) {
                 const delta = chunk.choices?.[0]?.delta
 
                 // 文本 delta
@@ -217,7 +185,7 @@ export function createCallLLM(config: LLMClientConfig): CallLLM {
                     ?.reasoning_content
                 if (rd) {
                     reasoningContent += rd
-                    if (onChunk) onChunk(rd)
+                    if (!signal?.aborted) onChunk(rd)
                     lastMeaningfulAt = Date.now()
                 }
 
@@ -240,7 +208,6 @@ export function createCallLLM(config: LLMClientConfig): CallLLM {
 
                 // Stall detection: stream alive but no meaningful content
                 if (Date.now() - lastMeaningfulAt > STALL_TIMEOUT_MS) {
-                    try { await iterator.return?.() } catch { /* ignore */ }
                     throw new Error(
                         'LLM Stream stalled: no meaningful content for >120s',
                     )
@@ -294,10 +261,10 @@ export function createCallLLM(config: LLMClientConfig): CallLLM {
         }
 
         // ─── 非流式模式（向后兼容） ────────────────────────────────
-        const data = await client.chat.completions.create({
+        const data = await withAbort(signal, () => client.chat.completions.create({
             ...requestParams,
             stream: false,
-        })
+        }, { signal }))
 
         const choice = data.choices?.[0]
         const message = choice?.message
@@ -348,7 +315,7 @@ export function createCallLLM(config: LLMClientConfig): CallLLM {
         }
 
         return response
-    }
+    })
 }
 
 // ─── OpenAI Provider ──────────────────────────────────────────────────────

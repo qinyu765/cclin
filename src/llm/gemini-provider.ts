@@ -26,7 +26,9 @@ import type {
     ContentBlock,
     LLMResponse,
 } from '../types.js'
-import { registerProvider } from './provider.js'
+import { withAbort } from '../utils/abort.js'
+import { readStream } from './stream.js'
+import { registerProvider, withRequestSignal } from './provider.js'
 import type { LLMProvider, ProviderConfig } from './provider.js'
 
 // ─── 消息格式转换 ─────────────────────────────────────────────────────────────
@@ -94,17 +96,16 @@ function toGeminiContents(messages: ChatMessage[]): Content[] {
         }
 
         if (msg.role === 'tool') {
-            result.push({
-                role: 'function',
-                parts: [
-                    {
-                        functionResponse: {
-                            name: msg.name ?? 'unknown',
-                            response: { result: msg.content },
-                        },
-                    },
-                ],
-            })
+            const part: Part = {
+                functionResponse: {
+                    name: msg.name ?? 'unknown',
+                    response: { result: msg.content },
+                },
+            }
+            // Gemini expects all responses for a parallel call in one turn.
+            const previous = result.at(-1)
+            if (previous?.role === 'function') previous.parts.push(part)
+            else result.push({ role: 'function', parts: [part] })
         }
     }
 
@@ -186,7 +187,7 @@ function generateToolCallId(): string {
 function createGeminiCallLLM(config: ProviderConfig): CallLLM {
     const genAI = new GoogleGenerativeAI(config.apiKey)
 
-    return async (messages, onChunk?) => {
+    return withRequestSignal(async (messages, onChunk, signal) => {
         const systemInstruction = extractSystemInstruction(messages)
         const contents = toGeminiContents(messages)
         const geminiTools = toGeminiTools(config.tools)
@@ -199,12 +200,19 @@ function createGeminiCallLLM(config: ProviderConfig): CallLLM {
 
         // ─── 流式模式 ─────────────────────────────────────────
         if (onChunk) {
-            const result = await model.generateContentStream({ contents })
+            const result = await withAbort(signal, () =>
+                model.generateContentStream({ contents }, { signal }).then(result => {
+                    // The SDK aggregates a second copy of the stream in parallel.
+                    // Observe its rejection even if iteration exits early.
+                    void result.response.catch(() => {})
+                    return result
+                }),
+            )
 
             let textContent = ''
             const functionCalls: FunctionCall[] = []
 
-            for await (const chunk of result.stream) {
+            for await (const chunk of readStream(result.stream, signal)) {
                 const text = chunk.text()
                 if (text) {
                     textContent += text
@@ -234,7 +242,7 @@ function createGeminiCallLLM(config: ProviderConfig): CallLLM {
                 content.push({ type: 'text', text: textContent })
             }
 
-            const resp = await result.response
+            const resp = await withAbort(signal, () => result.response)
             const usage = resp.usageMetadata
             const hasToolUse = content.some((c) => c.type === 'tool_use')
 
@@ -250,7 +258,7 @@ function createGeminiCallLLM(config: ProviderConfig): CallLLM {
         }
 
         // ─── 非流式模式 ───────────────────────────────────────
-        const result = await model.generateContent({ contents })
+        const result = await withAbort(signal, () => model.generateContent({ contents }, { signal }))
         const resp = result.response
         const parts = resp.candidates?.[0]?.content?.parts ?? []
         const functionCalls = extractFunctionCalls(parts)
@@ -289,7 +297,7 @@ function createGeminiCallLLM(config: ProviderConfig): CallLLM {
                 total: usage?.totalTokenCount ?? 0,
             },
         } satisfies LLMResponse
-    }
+    })
 }
 
 // ─── Gemini Provider ──────────────────────────────────────────────────────

@@ -18,6 +18,7 @@ import type { ChatTimelineAction } from './state/chat_timeline.js'
 import type {
     AgentMiddleware,
     ApprovalRequest,
+    ApprovalHooks,
     ApprovalDecision,
     UserContent,
 } from '../types.js'
@@ -41,12 +42,13 @@ export type AppProps = {
     /** 用户提交输入时的处理函数（由 Session 提供） */
     onSubmit: (content: UserContent) => Promise<void>
     /** 用户输入 "exit" 时触发，用于通知外层清理资源 */
-    onExit: () => void
+    onExit: () => void | Promise<void>
+    onCancel: () => void
     /** TUI 中间件就绪时的回调，将中间件注册到 Session */
     onMiddlewareReady: (mw: AgentMiddleware) => void
     /** 审批回调就绪时的回调，将 requestApproval 函数注入 Session */
     onApprovalReady: (
-        requestApproval: (req: ApprovalRequest) => Promise<ApprovalDecision>,
+        requestApproval: NonNullable<ApprovalHooks['requestApproval']>,
     ) => void
     /** 流式 chunk 处理器就绪时的回调，用于接收 assistant 增量文本 */
     onAssistantChunkReady: (
@@ -64,6 +66,7 @@ export function App({
     cwd,
     onSubmit,
     onExit,
+    onCancel,
     onMiddlewareReady,
     onApprovalReady,
     onAssistantChunkReady,
@@ -78,6 +81,7 @@ export function App({
     )
 
     const [busy, setBusy] = React.useState(false)
+    const busyRef = useRef(false)
     const [contextPercent, setContextPercent] = React.useState(0)
     const [activityTick, setActivityTick] = React.useState(0)
 
@@ -95,7 +99,6 @@ export function App({
     const tuiMiddleware = React.useMemo<AgentMiddleware>(() => ({
         name: 'tui',
         onTurnStart: ({ turn, input }) => {
-            setBusy(true)
             currentTurnRef.current = turn
             dispatch({ type: 'turn_start', turn, input })
         },
@@ -125,14 +128,18 @@ export function App({
                 finalText,
                 status,
             })
-            setBusy(false)
         },
         onContextUsage: ({ usagePercent }) => {
             setContextPercent(usagePercent)
         },
-        onContextCompacted: ({ status, beforeTokens, afterTokens, reductionPercent }) => {
-            setBusy(false)
-            if (status === 'success') {
+        onContextCompacted: ({ reason, status, beforeTokens, afterTokens, reductionPercent }) => {
+            if (status === 'cancelled') {
+                if (reason === 'manual') dispatch({
+                    type: 'append_system_message',
+                    title: 'Compact cancelled',
+                    content: 'Conversation history is unchanged.',
+                })
+            } else if (status === 'success') {
                 dispatch({
                     type: 'append_system_message',
                     title: 'Context compacted',
@@ -155,11 +162,20 @@ export function App({
     }), [dispatch])
 
     // 审批回调
-    const requestApproval = useCallback((req: ApprovalRequest): Promise<ApprovalDecision> => {
+    const requestApproval = useCallback((req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> => {
         return new Promise(resolve => {
             setApprovalText(`${req.toolName}: ${req.reason}`)
             setApprovalPending(true)
-            approvalResolver.current = resolve
+            const cancel = () => approvalResolver.current?.('deny')
+            approvalResolver.current = decision => {
+                signal?.removeEventListener('abort', cancel)
+                approvalResolver.current = null
+                setApprovalPending(false)
+                setApprovalText('')
+                resolve(decision)
+            }
+            signal?.addEventListener('abort', cancel, { once: true })
+            if (signal?.aborted) cancel()
         })
     }, [])
 
@@ -180,31 +196,35 @@ export function App({
 
     // 审批响应处理
     const handleApproval = useCallback((approved: boolean) => {
-        if (approvalResolver.current) {
-            approvalResolver.current(approved ? 'approve' : 'deny')
-            approvalResolver.current = null
-        }
-        setApprovalPending(false)
-        setApprovalText('')
+        approvalResolver.current?.(approved ? 'approve' : 'deny')
     }, [])
+
+    const submit = useCallback(async (content: UserContent) => {
+        if (busyRef.current) return
+        busyRef.current = true
+        setBusy(true)
+        try {
+            await onSubmit(content)
+        } finally {
+            approvalResolver.current?.('deny')
+            busyRef.current = false
+            setBusy(false)
+        }
+    }, [onSubmit])
 
     // 提交处理
     const handleSubmit = useCallback(async (input: string, attachments?: ImageAttachment[]) => {
-        if (input.toLowerCase() === 'exit') {
-            onExit()
+        const trimmed = input.trim()
+        const cmd = resolveCommand(trimmed)
+        if (cmd?.name === 'exit') {
+            await onExit()
             exit()
             return
         }
 
-        // 利用中央注册表解析 slash 命令（支持别名、大小写不敏感）
-        const trimmed = input.trim()
-        const cmd = resolveCommand(trimmed)
+        // Ink may deliver multiple submissions before React renders the busy state.
+        if (busyRef.current) return
         if (cmd) {
-            if (cmd.name === 'exit') {
-                onExit()
-                exit()
-                return
-            }
             if (cmd.name === 'clear') {
                 console.clear()
                 dispatch({ type: 'clear_all' })
@@ -238,14 +258,12 @@ export function App({
                 }
             }
             if (cmd.name === 'compact') {
-                setBusy(true)
                 dispatch({
                     type: 'append_system_message',
                     title: 'Compacting',
                     content: 'Compressing context history…',
                 })
-                await onSubmit(input)
-                // setBusy(false) is handled by onContextCompacted middleware
+                await submit('/compact')
                 return
             }
             if (cmd.name === 'image') {
@@ -264,8 +282,8 @@ export function App({
             attachments && attachments.length > 0
                 ? buildMultimodalContent(input, attachments)
                 : input
-        await onSubmit(content)
-    }, [onSubmit, onExit, exit, dispatch, model, approvalPolicy])
+        await submit(content)
+    }, [submit, onSubmit, onExit, exit, dispatch, model, approvalPolicy])
 
     return (
         <Box flexDirection="column" padding={1}>
@@ -282,6 +300,7 @@ export function App({
             {/* 输入区 */}
             <InputArea
                 busy={busy}
+                onCancel={onCancel}
                 onSubmit={handleSubmit}
                 approvalPending={approvalPending}
                 approvalText={approvalText}

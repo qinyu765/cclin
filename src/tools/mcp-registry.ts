@@ -64,12 +64,13 @@ export class McpToolRegistry {
                         source: 'mcp',
                         serverName,
                         originalName: rawTool.name,
-                        execute: async (input) => {
+                        execute: async (input, context) => {
                             const result =
                                 await this.pool.callTool(
                                     serverName,
                                     rawTool.name,
                                     input,
+                                    context?.signal,
                                 )
                             const isError =
                                 result.startsWith('Error:')

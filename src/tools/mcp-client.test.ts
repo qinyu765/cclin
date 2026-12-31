@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const connectMock = vi.fn()
@@ -204,6 +205,53 @@ describe('McpClientPool', () => {
             description: 'Search',
             inputSchema: { type: 'object' },
         }])
+    })
+
+    it('isolates MCP listeners and only cancels the in-flight request', async () => {
+        const pool = new McpClientPool()
+        await pool.connect('remote', { url: 'https://mcp.example.com/mcp' })
+        const controller = new AbortController()
+        const { signal } = controller
+        const cancelled: number[] = []
+        // Protocol.request in 1.28.0 leaves its anonymous listener attached on success.
+        callToolMock.mockImplementation(async ({ arguments: { id } }, _, options) => {
+            const local: AbortSignal = options.signal
+            local.addEventListener('abort', () => cancelled.push(id))
+            if (id === 10) {
+                await new Promise<void>((_, reject) => {
+                    local.addEventListener('abort', () => reject(local.reason))
+                })
+            }
+            return { content: [] }
+        })
+        for (let id = 0; id < 10; id++) {
+            await pool.callTool('remote', 'read', { id }, signal)
+            expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+        }
+        const active = pool.callTool('remote', 'read', { id: 10 }, signal)
+        controller.abort()
+        await expect(active).rejects.toMatchObject({ name: 'AbortError' })
+        expect(cancelled).toEqual([10])
+        expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+        await expect(pool.callTool('remote', 'read', {}, signal)).rejects.toMatchObject({ name: 'AbortError' })
+        expect(callToolMock).toHaveBeenCalledTimes(11)
+    })
+
+    it('aborts the underlying MCP request when the pool timeout expires', async () => {
+        vi.useFakeTimers()
+        try {
+            const pool = new McpClientPool()
+            await pool.connect('remote', { url: 'https://mcp.example.com/mcp', timeoutMs: 5000 })
+            callToolMock.mockImplementationOnce(() => new Promise(() => {}))
+            const pending = pool.callTool('remote', 'slow', {})
+            const rejection = expect(pending).rejects.toThrow(/timed out/)
+            await vi.advanceTimersByTimeAsync(5000)
+            await rejection
+            expect(callToolMock.mock.calls[0][2].signal.aborted).toBe(true)
+            expect(vi.getTimerCount()).toBe(0)
+        } finally {
+            vi.useRealTimers()
+        }
     })
 
     it('MCP 非文本结果不会被折叠为 empty result', async () => {
