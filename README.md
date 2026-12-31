@@ -3,8 +3,10 @@
 
 ## 特性
 
-- **ReAct 循环** — 手写 Think → Act → Observe 循环，脱离 SDK 自动编排
-- **11 个内置工具** — `read_file` / `write_file` / `edit_file` / `bash` / `list_directory` / `search_files` / `update_plan` / `get_memory` / `remember_note` / `search_history` / `create_skill`
+- **ReAct 循环** — 手写 Think → Act → Observe 循环，支持全链路 `AbortSignal` 可中断执行
+- **13 个内置工具** — `read_file` / `write_file` / `edit_file` / `bash` / `list_directory` / `search_files` / `update_plan` / `get_memory` / `remember_note` / `forget_note` / `search_memory` / `search_history` / `create_skill`
+- **分层记忆与轻量 BM25 检索** — 按全局（`global.json`）与项目（`projects/<hash12>.json`）分层持久化，原子写 + 跨进程文件锁，只读兼容旧版 `notes.md`，内置零依赖中英文分词与 BM25 排序
+- **跨系统兼容（macOS / Linux / Windows）** — 统一 `CCLIN_HOME`（兼容 `~`/`~/`/`~\`）、CRLF/LF 行尾保留、异步非阻塞跨平台 Shell 与进程树终止、安全剪贴板图片采集与三端 GitHub Actions CI 校验
 - **MCP 集成** — 通过配置文件接入任意 MCP Server 的外部工具
 - **Ink TUI** — 基于 React + Ink 的终端界面，实时展示工具调用和流式输出
 - **多行编辑** — Alt+Enter 换行、↑↓ 多行导航、ESC 清空输入
@@ -17,7 +19,7 @@
 - **会话持久化** — JSONL 日志记录，支持历史回放
 - **多模态输入** — `Alt+V` 从剪贴板粘贴图片，与支持 Vision 的模型（gpt-4o 等）对话
 - **Subagent 系统** — 父 Agent 可派遣子 Agent 完成子任务：阻塞式 `spawn_agent` 和异步式 `send_input` / `wait` / `close_agent` 两套方案
-- **学习闭环** — `remember_note` 跨会话笔记、`search_history` 历史检索、`create_skill` Skill 自我建立，无需模型微调的持续进化能力
+- **学习闭环** — `remember_note` / `forget_note` 分层笔记、`search_memory` / `search_history` BM25 检索、`create_skill` Skill 自我建立，无需模型微调的持续进化能力
 
 ## 技术栈
 
@@ -117,14 +119,14 @@ policy = "once"                 # always / once / session
 |------|------|
 | `Enter` | 提交输入 |
 | `Alt+Enter` / `Ctrl+J` | 插入换行（多行输入） |
-| `ESC` | 清空当前输入 |
+| `ESC` | 空闲时清空当前输入；运行中或审批等待时取消当前 Turn / 压缩 |
 | `↑↓` | 多行光标移动 |
 | `Ctrl+U` | 删除到当前行首 |
 | `Ctrl+A` / `Ctrl+E` | 跳转到行首 / 行尾 |
 | `/compact` | 手动压缩上下文 |
 | `/approve <mode>` | 切换审批策略 |
 | `Alt+V` | 附加剪切板里的图片（支持 png/jpg/webp/gif，≤20 MB） |
-| `Ctrl+C` | 退出 |
+| `Ctrl+C`（连按两次） | 中止当前操作并退出 |
 
 ## 测试
 
