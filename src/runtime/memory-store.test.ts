@@ -515,8 +515,11 @@ describe('scope migration and cross-process lock', () => {
             content: 'source note',
             scope: 'project',
         })
-        const projectsDir = path.dirname(await getProjectMemoryPath())
-        await fs.chmod(projectsDir, 0o555)
+        const projectFile = await getProjectMemoryPath()
+        const projectsDir = path.dirname(projectFile)
+        // Windows 忽略目录 chmod(0o555)，改设源文件的只读属性使 rename 覆盖失败
+        const isWin = process.platform === 'win32'
+        await fs.chmod(isWin ? projectFile : projectsDir, isWin ? 0o444 : 0o555)
         try {
             await expect(
                 saveMemoryNote({
@@ -537,12 +540,12 @@ describe('scope migration and cross-process lock', () => {
 
             // 源文件仍保留原记录（因为源写入失败）
             const projectRaw = (await readJsonFile(
-                await getProjectMemoryPath(),
+                projectFile,
             )) as Array<{ id: string; content: string }>
             expect(projectRaw.map((n) => n.id)).toEqual([created.id])
             expect(projectRaw[0].content).toBe('source note')
         } finally {
-            await fs.chmod(projectsDir, 0o755)
+            await fs.chmod(isWin ? projectFile : projectsDir, isWin ? 0o666 : 0o755)
         }
     })
 
