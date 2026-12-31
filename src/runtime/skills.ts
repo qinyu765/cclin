@@ -7,10 +7,11 @@
  *   3. 渲染 skills section 注入系统提示词
  */
 
-import { readFile, readdir, stat } from 'node:fs/promises'
+import { readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveCclinHome } from '../utils/paths.js'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -131,8 +132,21 @@ async function scanDirectory(
     results: SkillMetadata[],
     maxSkills: number,
     seenPaths: Set<string>,
+    seenDirs: Map<string, number>,
 ): Promise<void> {
     if (depth > MAX_SCAN_DEPTH || results.length >= maxSkills) return
+
+    // 用 realpath 记录每个目录已扫描的最浅 depth，防止循环软链，
+    // 同时避免深层路径先截断后较浅路径被误跳过。
+    let realDir: string
+    try {
+        realDir = await realpath(dir)
+    } catch {
+        realDir = resolve(dir)
+    }
+    const prevDepth = seenDirs.get(realDir)
+    if (prevDepth !== undefined && depth >= prevDepth) return
+    seenDirs.set(realDir, depth)
 
     let entries: import('node:fs').Dirent[]
     try {
@@ -148,8 +162,26 @@ async function scanDirectory(
         if (results.length >= maxSkills) return
         const fullPath = join(dir, entry.name)
 
-        if (entry.isFile() && entry.name === SKILL_FILENAME) {
-            const normalizedPath = resolve(fullPath)
+        let isFile = entry.isFile()
+        let isDirectory = entry.isDirectory()
+        // 兼容指向技能目录或 SKILL.md 的符号链接
+        if (entry.isSymbolicLink()) {
+            try {
+                const info = await stat(fullPath)
+                isFile = info.isFile()
+                isDirectory = info.isDirectory()
+            } catch {
+                continue // 断链或不可访问
+            }
+        }
+
+        if (isFile && entry.name === SKILL_FILENAME) {
+            let normalizedPath: string
+            try {
+                normalizedPath = await realpath(fullPath)
+            } catch {
+                normalizedPath = resolve(fullPath)
+            }
             if (seenPaths.has(normalizedPath)) continue
 
             try {
@@ -162,8 +194,15 @@ async function scanDirectory(
             } catch {
                 continue // file not readable
             }
-        } else if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) {
-            await scanDirectory(fullPath, depth + 1, results, maxSkills, seenPaths)
+        } else if (isDirectory && !SKIP_DIRS.has(entry.name)) {
+            await scanDirectory(
+                fullPath,
+                depth + 1,
+                results,
+                maxSkills,
+                seenPaths,
+                seenDirs,
+            )
         }
     }
 }
@@ -176,9 +215,7 @@ async function scanDirectory(
 function resolveSkillRoots(options: LoadSkillsOptions): string[] {
     const cwd = options.cwd ?? process.cwd()
     const home = options.homeDir ?? homedir()
-    const cclinHome = options.cclinHome
-        ?? process.env.CCLIN_HOME
-        ?? join(home, '.cclin')
+    const cclinHome = resolveCclinHome(options.cclinHome, { homeDir: home })
 
     return [
         join(cwd, '.agents', 'skills'),
@@ -197,6 +234,7 @@ export async function loadSkills(
     const maxSkills = Math.max(1, options.maxSkills ?? DEFAULT_MAX_SKILLS)
     const skills: SkillMetadata[] = []
     const seenPaths = new Set<string>()
+    const seenDirs = new Map<string, number>()
 
     for (const root of roots) {
         // Check if root directory exists before scanning
@@ -207,7 +245,7 @@ export async function loadSkills(
             continue // root doesn't exist
         }
 
-        await scanDirectory(root, 0, skills, maxSkills, seenPaths)
+        await scanDirectory(root, 0, skills, maxSkills, seenPaths, seenDirs)
     }
 
     return skills

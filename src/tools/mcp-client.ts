@@ -34,6 +34,37 @@ function isStdioConfig(c: MCPServerConfig): c is MCPStdioConfig {
     return 'command' in c
 }
 
+/** Windows 下需要通过 .cmd shim 启动的裸包管理器命令。 */
+const WINDOWS_BARE_PACKAGE_MANAGERS = new Set([
+    'npx',
+    'npm',
+    'pnpm',
+    'yarn',
+])
+
+/**
+ * 规范化 stdio MCP server 的启动命令。
+ *
+ * - 非 win32 平台保持原样。
+ * - win32 下，无扩展名的裸 `npx/npm/pnpm/yarn` 解析为 `<name>.cmd`。
+ * - 显式带扩展名（如 `npx.cmd`、`node.exe`）或含路径分隔符的命令保持不变。
+ */
+export function normalizeMcpStdioCommand(
+    command: string,
+    platform: NodeJS.Platform = process.platform,
+): string {
+    if (platform !== 'win32') return command
+    const trimmed = command.trim()
+    if (!trimmed) return command
+    if (trimmed.includes('/') || trimmed.includes('\\')) return command
+    if (/\.[a-z0-9]+$/i.test(trimmed)) return command
+    const lower = trimmed.toLowerCase()
+    if (WINDOWS_BARE_PACKAGE_MANAGERS.has(lower)) {
+        return `${lower}.cmd`
+    }
+    return command
+}
+
 function mergeProcessEnv(
     env?: Record<string, string>,
 ): Record<string, string> | undefined {
@@ -125,7 +156,7 @@ export async function createMcpTransportAndConnect(
 
     if (isStdioConfig(config)) {
         const transport = new StdioClientTransport({
-            command: config.command,
+            command: normalizeMcpStdioCommand(config.command),
             args: config.args,
             env: mergeProcessEnv(config.env),
             stderr: 'ignore',

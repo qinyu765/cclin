@@ -9,9 +9,14 @@
  */
 
 import * as fs from 'node:fs/promises'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import {
+    normalizePathForHash,
+    resolveCclinHome,
+} from '../utils/paths.js'
+
+export { normalizePathForHash, resolveCclinHome }
 
 // ─── 常量 ─────────────────────────────────────────────────────────────────────
 
@@ -23,6 +28,10 @@ export const MEMORY_LOCK_RETRY_MS = 20
 export const MEMORY_LOCK_TIMEOUT_MS = 5000
 /** 跨进程文件锁：陈旧锁回收阈值。 */
 export const MEMORY_LOCK_STALE_MS = 10_000
+/** 原子写 rename 在 Windows 短暂 EPERM/EACCES 时的最大重试次数。 */
+export const ATOMIC_RENAME_RETRY_COUNT = 3
+/** 原子写 rename 重试基础间隔（毫秒）。 */
+export const ATOMIC_RENAME_RETRY_DELAY_MS = 20
 
 // ─── 类型 ─────────────────────────────────────────────────────────────────────
 
@@ -50,12 +59,16 @@ export interface SaveMemoryNoteInput {
     id?: string
     cwd?: string
     home?: string
+    /** 平台覆盖（便于在非 Windows 环境单测 win32 迁移逻辑）。 */
+    platform?: NodeJS.Platform
 }
 
 /** 记忆存储定位选项。 */
 export interface MemoryStoreOptions {
     cwd?: string
     home?: string
+    /** 平台覆盖（默认 process.platform）。 */
+    platform?: NodeJS.Platform
 }
 
 /** 列出笔记的选项。 */
@@ -64,20 +77,6 @@ export interface ListMemoryNotesOptions extends MemoryStoreOptions {
 }
 
 // ─── 路径解析 ─────────────────────────────────────────────────────────────────
-
-/**
- * 解析 cclin 主目录：显式参数 > CCLIN_HOME 环境变量 > ~/.cclin。
- *
- * 与 src/index.ts / src/config/loader.ts 保持一致：trim 后非空即原样使用，
- * 不私自展开 `~` 或 resolve 相对路径，避免同一环境分裂成不同路径。
- */
-export function resolveCclinHome(overrideHome?: string): string {
-    const raw = (overrideHome ?? process.env.CCLIN_HOME ?? '').trim()
-    if (!raw) {
-        return path.join(os.homedir(), '.cclin')
-    }
-    return raw
-}
 
 /** 获取 memories 目录。 */
 export function getMemoriesDir(home?: string): string {
@@ -112,28 +111,197 @@ export async function normalizeCwd(cwd?: string): Promise<string> {
 }
 
 /**
- * 计算项目目录哈希：realpath 规范化后取 SHA-256 前 12 位十六进制。
+ * 计算旧规则项目哈希：realpath/path.resolve 原始字符串直接 SHA-256 前 12 位。
  */
-export async function computeCwdHash(cwd?: string): Promise<string> {
-    const normalized = await normalizeCwd(cwd)
-    return createHash('sha256').update(normalized).digest('hex').slice(0, 12)
+export function computeLegacyPathHash(rawNormalizedPath: string): string {
+    return createHash('sha256').update(rawNormalizedPath).digest('hex').slice(0, 12)
+}
+
+/** 同时计算当前哈希与旧规则哈希，用于 win32 旧项目库迁移。 */
+export async function computePathHashes(
+    cwd?: string,
+    platform: NodeJS.Platform = process.platform,
+): Promise<{
+    resolvedPath: string
+    currentHash: string
+    legacyHash: string
+}> {
+    const resolvedPath = await normalizeCwd(cwd)
+    const legacyHash = computeLegacyPathHash(resolvedPath)
+    const currentHash = computeLegacyPathHash(
+        normalizePathForHash(resolvedPath, platform),
+    )
+    return { resolvedPath, currentHash, legacyHash }
 }
 
 /**
- * 获取项目笔记文件路径。
+ * 计算项目目录哈希：realpath 规范化 + 平台规范化后取 SHA-256 前 12 位。
+ */
+export async function computeCwdHash(
+    cwd?: string,
+    platform: NodeJS.Platform = process.platform,
+): Promise<string> {
+    const { currentHash } = await computePathHashes(cwd, platform)
+    return currentHash
+}
+
+/**
+ * 规范化用于项目哈希的 cwd。
+ *
+ * win32 下对盘符与路径大小写不敏感、统一分隔符，避免 `C:\Repo` 与
+ * `c:\repo` 被算成两个不同项目库。
+ */
+export function normalizeCwdForHash(
+    cwdPath: string,
+    platform: NodeJS.Platform = process.platform,
+): string {
+    return normalizePathForHash(cwdPath, platform)
+}
+
+export interface ProjectMemoryPathInfo {
+    /** 新规则哈希对应的项目笔记路径。 */
+    currentPath: string
+    /** win32 下旧规则哈希对应的遗留路径（无差异时为 null）。 */
+    legacyPath: string | null
+}
+
+/**
+ * 获取项目笔记的新/旧路径信息，用于 win32 旧哈希兼容迁移。
+ */
+export async function getProjectMemoryPathInfo(
+    options: MemoryStoreOptions = {},
+): Promise<ProjectMemoryPathInfo> {
+    const platform = options.platform ?? process.platform
+    const { currentHash, legacyHash } = await computePathHashes(
+        options.cwd,
+        platform,
+    )
+    const projectsDir = path.join(getMemoriesDir(options.home), 'projects')
+    const currentPath = path.join(projectsDir, `${currentHash}.json`)
+    const legacyPath =
+        platform === 'win32' && legacyHash !== currentHash
+            ? path.join(projectsDir, `${legacyHash}.json`)
+            : null
+    return { currentPath, legacyPath }
+}
+
+/**
+ * 获取项目笔记文件路径（新规则路径）。
  *
  * 支持 getProjectMemoryPath(cwd) / getProjectMemoryPath({cwd, home})。
  */
 export async function getProjectMemoryPath(
     cwdOrOptions?: string | MemoryStoreOptions,
     homeOverride?: string,
+    platformOverride?: NodeJS.Platform,
 ): Promise<string> {
     const options: MemoryStoreOptions =
         typeof cwdOrOptions === 'string'
-            ? { cwd: cwdOrOptions, home: homeOverride }
+            ? {
+                  cwd: cwdOrOptions,
+                  home: homeOverride,
+                  platform: platformOverride,
+              }
             : (cwdOrOptions ?? {})
-    const hash = await computeCwdHash(options.cwd)
-    return path.join(getMemoriesDir(options.home), 'projects', `${hash}.json`)
+    return (await getProjectMemoryPathInfo(options)).currentPath
+}
+
+/** 获取 win32 旧规则项目笔记路径（非 win32 或无差异时为 null）。 */
+export async function getLegacyProjectMemoryPath(
+    cwdOrOptions?: string | MemoryStoreOptions,
+    homeOverride?: string,
+    platformOverride?: NodeJS.Platform,
+): Promise<string | null> {
+    const options: MemoryStoreOptions =
+        typeof cwdOrOptions === 'string'
+            ? {
+                  cwd: cwdOrOptions,
+                  home: homeOverride,
+                  platform: platformOverride,
+              }
+            : (cwdOrOptions ?? {})
+    return (await getProjectMemoryPathInfo(options)).legacyPath
+}
+
+async function memoryFileExists(filePath: string): Promise<boolean> {
+    try {
+        await fs.access(filePath)
+        return true
+    } catch {
+        return false
+    }
+}
+
+export interface ResolvedProjectMemoryPath {
+    /** 实际应读取的路径（可能是旧文件）。 */
+    path: string
+    /** 新规则路径。 */
+    currentPath: string
+    /** 旧规则路径（若有）。 */
+    legacyPath: string | null
+    /** 是否回退到了旧文件。 */
+    usingLegacy: boolean
+}
+
+async function resolveProjectMemoryReadPathFromInfo(
+    info: ProjectMemoryPathInfo,
+): Promise<ResolvedProjectMemoryPath> {
+    if (!info.legacyPath) {
+        return {
+            path: info.currentPath,
+            currentPath: info.currentPath,
+            legacyPath: null,
+            usingLegacy: false,
+        }
+    }
+    if (await memoryFileExists(info.currentPath)) {
+        return {
+            path: info.currentPath,
+            currentPath: info.currentPath,
+            legacyPath: info.legacyPath,
+            usingLegacy: false,
+        }
+    }
+    if (await memoryFileExists(info.legacyPath)) {
+        return {
+            path: info.legacyPath,
+            currentPath: info.currentPath,
+            legacyPath: info.legacyPath,
+            usingLegacy: true,
+        }
+    }
+    return {
+        path: info.currentPath,
+        currentPath: info.currentPath,
+        legacyPath: info.legacyPath,
+        usingLegacy: false,
+    }
+}
+
+/**
+ * 读路径解析：win32 下新哈希文件不存在而旧哈希文件存在时回退读取旧文件。
+ */
+export async function resolveProjectMemoryReadPath(
+    options: MemoryStoreOptions = {},
+): Promise<ResolvedProjectMemoryPath> {
+    const info = await getProjectMemoryPathInfo(options)
+    return resolveProjectMemoryReadPathFromInfo(info)
+}
+
+/**
+ * 写路径迁移：写入新哈希文件成功后清理旧哈希文件。
+ */
+export async function writeProjectMemoryWithLegacyMigration(
+    info: ProjectMemoryPathInfo,
+    notes: MemoryNote[],
+    platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+    await writeJsonAtomic(info.currentPath, notes, platform)
+    if (info.legacyPath && info.legacyPath !== info.currentPath) {
+        await fs.rm(info.legacyPath, { force: true }).catch(() => {
+            /* 旧文件清理失败不影响已成功写入的新文件 */
+        })
+    }
 }
 
 /** 按作用域获取笔记文件路径。 */
@@ -287,8 +455,17 @@ async function readNotesFile(
     return notes
 }
 
-/** 原子写入 JSON：同目录临时文件 + rename，失败时清理临时文件。 */
-async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+/**
+ * 原子写入 JSON：同目录临时文件 + rename，失败时清理临时文件。
+ *
+ * 仅 win32 平台在目标文件被杀毒/索引服务短暂占用（EPERM/EACCES/EBUSY）
+ * 时做有限次短间隔重试，最终失败仍清理临时文件。
+ */
+export async function writeJsonAtomic(
+    filePath: string,
+    data: unknown,
+    platform: NodeJS.Platform = process.platform,
+): Promise<void> {
     const dir = path.dirname(filePath)
     await fs.mkdir(dir, { recursive: true })
     const tmpName = `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`
@@ -296,7 +473,29 @@ async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
     const payload = `${JSON.stringify(data, null, 2)}\n`
     try {
         await fs.writeFile(tmpPath, payload, 'utf-8')
-        await fs.rename(tmpPath, filePath)
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await fs.rename(tmpPath, filePath)
+                break
+            } catch (err) {
+                const code = (err as NodeJS.ErrnoException).code
+                const retryable =
+                    platform === 'win32' &&
+                    (code === 'EPERM' ||
+                        code === 'EACCES' ||
+                        code === 'EBUSY')
+                if (
+                    retryable &&
+                    attempt < ATOMIC_RENAME_RETRY_COUNT
+                ) {
+                    await delay(
+                        ATOMIC_RENAME_RETRY_DELAY_MS * (attempt + 1),
+                    )
+                    continue
+                }
+                throw err
+            }
+        }
     } catch (err) {
         await fs.rm(tmpPath, { force: true }).catch(() => {
             /* ignore */
@@ -506,14 +705,27 @@ export async function saveMemoryNote(
     const hasTags = input.tags !== undefined
     const tags = hasTags ? normalizeTags(input.tags) : undefined
 
-    const options: MemoryStoreOptions = { cwd: input.cwd, home }
-    const projectPath = await getProjectMemoryPath(options)
+    const platform = input.platform ?? process.platform
+    const options: MemoryStoreOptions = { cwd: input.cwd, home, platform }
+    const projectPathInfo = await getProjectMemoryPathInfo(options)
     const globalPath = getGlobalMemoryPath(home)
 
     return withMemoryLock(home, async () => {
         // 写路径必须读取全部条目且严格报错，禁止截断或把损坏文件当空库覆盖
-        const projectNotes = await readNotesFile(projectPath, 'project')
+        const projectRead =
+            await resolveProjectMemoryReadPathFromInfo(projectPathInfo)
+        const projectNotes = await readNotesFile(projectRead.path, 'project')
         const globalNotes = await readNotesFile(globalPath, 'global')
+        const writeProject = async (notes: MemoryNote[]): Promise<void> => {
+            await writeProjectMemoryWithLegacyMigration(
+                projectPathInfo,
+                notes,
+                platform,
+            )
+        }
+        const writeGlobal = async (notes: MemoryNote[]): Promise<void> => {
+            await writeJsonAtomic(globalPath, notes, platform)
+        }
 
         // ── 1. 传入 id：按 id 更新 ────────────────────────────────────────
         if (requestedId) {
@@ -542,10 +754,10 @@ export async function saveMemoryNote(
                 })
                 if (created.scope === 'global') {
                     globalNotes.push(created)
-                    await writeJsonAtomic(globalPath, globalNotes)
+                    await writeGlobal(globalNotes)
                 } else {
                     projectNotes.push(created)
-                    await writeJsonAtomic(projectPath, projectNotes)
+                    await writeProject(projectNotes)
                 }
                 return created
             }
@@ -564,26 +776,24 @@ export async function saveMemoryNote(
                     effectiveScope === 'global' ? globalNotes : projectNotes
                 const nextList = [...list]
                 nextList[found.index] = updated
-                await writeJsonAtomic(
-                    effectiveScope === 'global' ? globalPath : projectPath,
-                    nextList,
-                )
+                if (effectiveScope === 'global') await writeGlobal(nextList)
+                else await writeProject(nextList)
                 return updated
             }
 
             // 跨 scope 迁移：先原子写入目标文件，成功后再从源文件移除
             const targetIsGlobal = effectiveScope === 'global'
-            const targetPath = targetIsGlobal ? globalPath : projectPath
-            const sourcePath = targetIsGlobal ? projectPath : globalPath
             const targetBase = targetIsGlobal ? globalNotes : projectNotes
             const sourceBase = targetIsGlobal ? projectNotes : globalNotes
             const nextTarget = [
                 ...targetBase.filter((n) => n.id !== updated.id),
                 updated,
             ]
-            await writeJsonAtomic(targetPath, nextTarget)
+            if (targetIsGlobal) await writeGlobal(nextTarget)
+            else await writeProject(nextTarget)
             const nextSource = sourceBase.filter((n) => n.id !== updated.id)
-            await writeJsonAtomic(sourcePath, nextSource)
+            if (targetIsGlobal) await writeProject(nextSource)
+            else await writeGlobal(nextSource)
             return updated
         }
 
@@ -591,8 +801,6 @@ export async function saveMemoryNote(
         const targetScope = explicitScope ?? 'project'
         const targetList =
             targetScope === 'global' ? globalNotes : projectNotes
-        const targetPath =
-            targetScope === 'global' ? globalPath : projectPath
         const dupIndex = targetList.findIndex(
             (n) => n.scope === targetScope && n.content.trim() === content,
         )
@@ -607,7 +815,8 @@ export async function saveMemoryNote(
             })
             const nextList = [...targetList]
             nextList[dupIndex] = updated
-            await writeJsonAtomic(targetPath, nextList)
+            if (targetScope === 'global') await writeGlobal(nextList)
+            else await writeProject(nextList)
             return updated
         }
 
@@ -619,7 +828,9 @@ export async function saveMemoryNote(
             tags,
             now: new Date().toISOString(),
         })
-        await writeJsonAtomic(targetPath, [...targetList, created])
+        const nextList = [...targetList, created]
+        if (targetScope === 'global') await writeGlobal(nextList)
+        else await writeProject(nextList)
         return created
     })
 }
@@ -641,9 +852,11 @@ export async function deleteMemoryNote(
         typeof options === 'string' ? { scope: options } : (options ?? {})
     const home = resolveCclinHome(normalizedOptions.home)
     const scopeFilter = normalizedOptions.scope
-    const projectPath = await getProjectMemoryPath({
+    const platform = normalizedOptions.platform ?? process.platform
+    const projectPathInfo = await getProjectMemoryPathInfo({
         cwd: normalizedOptions.cwd,
         home,
+        platform,
     })
     const globalPath = getGlobalMemoryPath(home)
 
@@ -651,10 +864,19 @@ export async function deleteMemoryNote(
         let deleted = false
 
         if (!scopeFilter || scopeFilter === 'project') {
-            const projectNotes = await readNotesFile(projectPath, 'project')
+            const projectRead =
+                await resolveProjectMemoryReadPathFromInfo(projectPathInfo)
+            const projectNotes = await readNotesFile(
+                projectRead.path,
+                'project',
+            )
             const filtered = projectNotes.filter((n) => n.id !== noteId)
             if (filtered.length !== projectNotes.length) {
-                await writeJsonAtomic(projectPath, filtered)
+                await writeProjectMemoryWithLegacyMigration(
+                    projectPathInfo,
+                    filtered,
+                    platform,
+                )
                 deleted = true
             }
         }
@@ -663,7 +885,7 @@ export async function deleteMemoryNote(
             const globalNotes = await readNotesFile(globalPath, 'global')
             const filtered = globalNotes.filter((n) => n.id !== noteId)
             if (filtered.length !== globalNotes.length) {
-                await writeJsonAtomic(globalPath, filtered)
+                await writeJsonAtomic(globalPath, filtered, platform)
                 deleted = true
             }
         }
@@ -688,14 +910,20 @@ export async function listMemoryNotes(
             : (options ?? {})
     const scope = normalized.scope ?? 'all'
     const home = resolveCclinHome(normalized.home)
+    const platform = normalized.platform ?? process.platform
 
     const projectNotes =
         scope === 'all' || scope === 'project'
-            ? await readNotesFile(
-                  await getProjectMemoryPath({ cwd: normalized.cwd, home }),
-                  'project',
-                  { maxNotes: MAX_NOTES_PER_FILE },
-              )
+            ? await (async () => {
+                  const projectRead = await resolveProjectMemoryReadPath({
+                      cwd: normalized.cwd,
+                      home,
+                      platform,
+                  })
+                  return readNotesFile(projectRead.path, 'project', {
+                      maxNotes: MAX_NOTES_PER_FILE,
+                  })
+              })()
             : []
     const globalNotes =
         scope === 'all' || scope === 'global'

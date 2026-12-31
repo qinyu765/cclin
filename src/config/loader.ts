@@ -11,17 +11,16 @@
 
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { parse as parseToml } from 'smol-toml'
 import { DEFAULT_CONFIG } from './types.js'
 import type { CclinConfig, LLMProviderType, ApprovalPolicy } from './types.js'
+import { resolveCclinHome } from '../utils/paths.js'
 
 // ─── Paths ────────────────────────────────────────────────────────────────
 
 /** Resolve the cclin home directory. */
 export function getCclinHome(): string {
-    const configured = process.env.CCLIN_HOME?.trim()
-    return configured || join(homedir(), '.cclin')
+    return resolveCclinHome()
 }
 
 /** Resolve the config file path. */

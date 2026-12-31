@@ -8,13 +8,13 @@
  */
 
 import * as fs from 'node:fs/promises'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import type { ToolDefinition } from '../types.js'
+import { resolveCclinHome } from '../utils/paths.js'
 
 /** 获取 cclin 主目录，支持 CCLIN_HOME 环境变量重定向。 */
 function getCclinHome(): string {
-    return process.env.CCLIN_HOME ?? path.join(os.homedir(), '.cclin')
+    return resolveCclinHome()
 }
 
 /** 将 skill name 转为安全的目录名（只允许字母、数字、连字符、下划线）。 */

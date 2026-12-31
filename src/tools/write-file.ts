@@ -36,7 +36,7 @@ export const writeFileTool: ToolDefinition = {
         try {
             await fs.mkdir(path.dirname(resolved), { recursive: true })
             await fs.writeFile(resolved, content, 'utf-8')
-            const lines = content.split('\n').length
+            const lines = content.split(/\r?\n/).length
             return { output: `File written: ${resolved} (${lines} lines, ${content.length} bytes)` }
         } catch (err) {
             return { output: `write_file failed: ${(err as Error).message}`, isError: true }

@@ -4,15 +4,15 @@
 
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import type {
     MCPAuthConfig,
     MCPConfigFile,
     MCPServerConfig,
 } from '../types.js'
+import { resolveCclinHome } from '../utils/paths.js'
 
 function getCclinHome(): string {
-    return process.env.CCLIN_HOME?.trim() || join(homedir(), '.cclin')
+    return resolveCclinHome()
 }
 
 export function getMcpConfigPaths(cwd = process.cwd()): string[] {

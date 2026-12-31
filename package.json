@@ -15,7 +15,7 @@
   },
   "scripts": {
     "dev": "tsx src/index.ts",
-    "build": "tsc && node -e \"const fs=require('fs');const p=require('path');fs.mkdirSync(p.join('dist','runtime'),{recursive:true});fs.copyFileSync(p.join('src','runtime','prompt.md'),p.join('dist','runtime','prompt.md'))\"",
+    "build": "tsc && node -e \"const fs=require('node:fs');const path=require('node:path');const out=path.join('dist','runtime');fs.mkdirSync(out,{recursive:true});for(const file of ['prompt.md','skills-usage.md']){fs.copyFileSync(path.join('src','runtime',file),path.join(out,file))}\"",
     "prepublishOnly": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

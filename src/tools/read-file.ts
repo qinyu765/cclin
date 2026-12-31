@@ -34,7 +34,7 @@ export const readFileTool: ToolDefinition = {
 
         try {
             const raw = await fs.readFile(resolved, 'utf-8')
-            let lines = raw.split('\n')
+            let lines = raw.split(/\r?\n/)
             const totalLines = lines.length
 
             const offset = Math.max(0, Number(input.offset) || 0)

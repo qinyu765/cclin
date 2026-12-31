@@ -11,8 +11,9 @@
 
 import os from 'node:os'
 import { readFile } from 'node:fs/promises'
-import { join, dirname, resolve } from 'node:path'
+import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveCclinHome } from '../utils/paths.js'
 
 // ─── 模板引擎 ────────────────────────────────────────────────────────────────
 
@@ -50,23 +51,6 @@ function resolveUsername(): string {
 
 /** 文件加载结果。 */
 type FileLoadResult = { path: string; content: string } | null
-
-/**
- * 解析 cclin 主目录（存放 SOUL.md 等用户配置）。
- *
- * 优先级：环境变量 CCLIN_HOME > ~/.cclin
- */
-function resolveCclinHome(): string {
-    const homeDir = os.homedir()
-    const configured = process.env.CCLIN_HOME?.trim()
-    if (configured) {
-        if (configured.startsWith('~/')) {
-            return resolve(join(homeDir, configured.slice(2)))
-        }
-        return resolve(configured)
-    }
-    return join(homeDir, '.cclin')
-}
 
 /**
  * 读取项目根目录的 AGENTS.md。

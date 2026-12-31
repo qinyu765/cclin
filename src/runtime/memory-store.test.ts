@@ -15,6 +15,7 @@ import {
     listMemoryNotes,
     getGlobalMemoryPath,
     getProjectMemoryPath,
+    normalizePathForHash,
     getMemoriesDir,
     getLegacyNotesPath,
     computeCwdHash,
@@ -106,7 +107,10 @@ describe('layered storage and isolation', () => {
 
         // 项目文件按 cwd realpath 的 SHA-256 前 12 位命名
         const realA = await fs.realpath(projectA)
-        const expectedHash = createHash('sha256').update(realA).digest('hex').slice(0, 12)
+        const expectedHash = createHash('sha256')
+            .update(normalizePathForHash(realA))
+            .digest('hex')
+            .slice(0, 12)
         const projectAPath = await getProjectMemoryPath(projectA)
         const projectBPath = await getProjectMemoryPath(projectB)
         expect(path.basename(projectAPath)).toBe(`${expectedHash}.json`)
@@ -152,13 +156,13 @@ describe('layered storage and isolation', () => {
         const missingDir = path.join(tempRoot, 'does-not-exist')
         const fallbackHash = await computeCwdHash(missingDir)
         const expectedFallback = createHash('sha256')
-            .update(path.resolve(missingDir))
+            .update(normalizePathForHash(path.resolve(missingDir)))
             .digest('hex')
             .slice(0, 12)
         expect(fallbackHash).toBe(expectedFallback)
     })
 
-    it('resolves CCLIN_HOME with trim and without private ~ expansion', async () => {
+    it('resolves CCLIN_HOME with trim and ~ expansion', async () => {
         process.env.CCLIN_HOME = `  ${tempRoot}  `
         expect(resolveCclinHome()).toBe(tempRoot)
         expect(getGlobalMemoryPath()).toBe(
@@ -169,7 +173,13 @@ describe('layered storage and isolation', () => {
         expect(resolveCclinHome()).toBe(path.join(os.homedir(), '.cclin'))
 
         process.env.CCLIN_HOME = '~/custom-cclin'
-        expect(resolveCclinHome()).toBe('~/custom-cclin')
+        expect(resolveCclinHome()).toBe(
+            path.join(os.homedir(), 'custom-cclin'),
+        )
+        process.env.CCLIN_HOME = '~\\windows-cclin'
+        expect(resolveCclinHome()).toBe(
+            path.join(os.homedir(), 'windows-cclin'),
+        )
         expect(resolveCclinHome('  /tmp/override-home  ')).toBe(
             '/tmp/override-home',
         )

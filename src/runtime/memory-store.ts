@@ -20,7 +20,18 @@ export {
     getLegacyNotesPath,
     getHistoryDir,
     normalizeCwd,
+    normalizeCwdForHash,
+    normalizePathForHash,
     computeCwdHash,
+    computeLegacyPathHash,
+    computePathHashes,
+    getProjectMemoryPathInfo,
+    getLegacyProjectMemoryPath,
+    resolveProjectMemoryReadPath,
+    writeProjectMemoryWithLegacyMigration,
+    writeJsonAtomic,
+    ATOMIC_RENAME_RETRY_COUNT,
+    ATOMIC_RENAME_RETRY_DELAY_MS,
     getProjectMemoryPath,
     getMemoryFilePath,
     getMemoryLockPath,
@@ -32,6 +43,8 @@ export {
     type SaveMemoryNoteInput,
     type MemoryStoreOptions,
     type ListMemoryNotesOptions,
+    type ProjectMemoryPathInfo,
+    type ResolvedProjectMemoryPath,
 } from './memory-storage.js'
 
 export {

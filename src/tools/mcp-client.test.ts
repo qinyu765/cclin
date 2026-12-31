@@ -45,6 +45,7 @@ import {
     buildMcpAuthHeaders,
     createMcpTransportAndConnect,
     McpClientPool,
+    normalizeMcpStdioCommand,
 } from './mcp-client.js'
 
 describe('MCP client helpers', () => {
@@ -142,6 +143,36 @@ describe('MCP client helpers', () => {
                 },
             }),
         )
+    })
+
+    it('非 win32 平台保持 stdio 命令原样', () => {
+        expect(normalizeMcpStdioCommand('npx', 'linux')).toBe('npx')
+        expect(normalizeMcpStdioCommand('npx', 'darwin')).toBe('npx')
+    })
+
+    it('win32 下将无扩展名的 npx/npm/pnpm/yarn 规范化为 .cmd', () => {
+        expect(normalizeMcpStdioCommand('npx', 'win32')).toBe('npx.cmd')
+        expect(normalizeMcpStdioCommand('npm', 'win32')).toBe('npm.cmd')
+        expect(normalizeMcpStdioCommand('pnpm', 'win32')).toBe('pnpm.cmd')
+        expect(normalizeMcpStdioCommand('yarn', 'win32')).toBe('yarn.cmd')
+    })
+
+    it('win32 下保留显式扩展名或带路径的命令不变', () => {
+        expect(normalizeMcpStdioCommand('npx.cmd', 'win32')).toBe('npx.cmd')
+        expect(normalizeMcpStdioCommand('node.exe', 'win32')).toBe('node.exe')
+        expect(normalizeMcpStdioCommand('node', 'win32')).toBe('node')
+        expect(
+            normalizeMcpStdioCommand(
+                'C:\\Program Files\\nodejs\\npx',
+                'win32',
+            ),
+        ).toBe('C:\\Program Files\\nodejs\\npx')
+        expect(
+            normalizeMcpStdioCommand(
+                './node_modules/.bin/npx',
+                'win32',
+            ),
+        ).toBe('./node_modules/.bin/npx')
     })
 })
 
