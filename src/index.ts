@@ -9,7 +9,7 @@
 
 import React from 'react'
 import { render } from 'ink'
-import { loadConfig } from './config/index.js'
+import { loadConfig, getCclinHome } from './config/index.js'
 import { createProvider } from './llm/provider.js'
 // Side-effect: registers OpenAI provider
 import './llm/client.js'
@@ -32,6 +32,8 @@ import { listDirectoryTool } from './tools/list-directory.js'
 import { updatePlanTool } from './tools/update-plan.js'
 import { getMemoryTool } from './tools/get-memory.js'
 import { rememberNoteTool } from './tools/remember-note.js'
+import { forgetNoteTool } from './tools/forget-note.js'
+import { searchMemoryTool } from './tools/search-memory.js'
 import { searchHistoryTool } from './tools/search-history.js'
 import { createSkillTool } from './tools/create-skill.js'
 import { searchFilesTool } from './tools/search-files.js'
@@ -41,7 +43,6 @@ import { SubAgentManager } from './tools/subagent-manager.js'
 import { createAsyncSubAgentTools } from './tools/subagent-tools.js'
 import { App } from './tui/app.js'
 import { JsonlHistorySink } from './runtime/history.js'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import type {
     AgentMiddleware,
@@ -76,6 +77,8 @@ router.registerNativeTools([
     updatePlanTool,
     getMemoryTool,
     rememberNoteTool,
+    forgetNoteTool,
+    searchMemoryTool,
     searchHistoryTool,
     createSkillTool,
     searchFilesTool,
@@ -98,6 +101,7 @@ childRouter.registerNativeTools([
     listDirectoryTool,
     searchFilesTool,
     getMemoryTool,
+    searchMemoryTool,
     searchHistoryTool,
 ])
 
@@ -216,7 +220,7 @@ const handleExit = () => {
 
 const handleMiddlewareReady = (mw: AgentMiddleware) => {
     // 每次启动创建新会话历史文件（按日期归档）
-    const cclinHome = process.env.CCLIN_HOME ?? path.join(os.homedir(), '.cclin')
+    const cclinHome = getCclinHome()
     const today = new Date().toISOString().slice(0, 10) // YYYY-MM-DD
     const historyFile = path.join(cclinHome, 'history', `${today}.jsonl`)
     historySink = new JsonlHistorySink(historyFile)

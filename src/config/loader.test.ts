@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { DEFAULT_CONFIG } from './types.js'
 
 // Mock fs
@@ -31,6 +32,16 @@ describe('getCclinHome', () => {
     it('falls back to ~/.cclin', () => {
         delete process.env.CCLIN_HOME
         const home = require('node:os').homedir()
+        expect(getCclinHome()).toBe(join(home, '.cclin'))
+    })
+
+    it('trims CCLIN_HOME and ignores whitespace-only values', () => {
+        const tempHome = join(tmpdir(), 'cclin-loader-test-home')
+        process.env.CCLIN_HOME = `  ${tempHome}  `
+        expect(getCclinHome()).toBe(tempHome)
+        delete process.env.CCLIN_HOME
+        const home = require('node:os').homedir()
+        process.env.CCLIN_HOME = '   '
         expect(getCclinHome()).toBe(join(home, '.cclin'))
     })
 })

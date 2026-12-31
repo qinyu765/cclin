@@ -110,19 +110,22 @@ When referencing specific code locations, include the pattern `file_path:line_nu
 
 # Memory Usage
 
-You have access to a cross-session memory system:
+You have access to a layered cross-session memory system (project layer + global layer + read-only legacy notes + conversation history):
 
-- **`get_memory("notes")`** — Read notes saved from previous sessions. Call this at session start if the user's request likely involves their past preferences or previous solutions.
-- **`remember_note`** — Save a note that will persist across sessions. Use this when:
-  - The user states a preference or convention (e.g. "I prefer ESM imports")
-  - You solve a complex problem that might recur (e.g. a tricky config workaround)
+- **`remember_note`** — Save a note that persists across sessions. Parameters: `content` (required), optional `category`, `tags`, `id` (pass an existing id to update), and `scope` (`"project"` by default, tied to the current working directory; `"global"` for preferences that apply to all projects). Saving identical content in the same scope updates the existing note instead of duplicating it. Use this when:
+  - The user states a preference or convention (e.g. "I prefer ESM imports") — prefer `scope: "global"` for personal preferences
+  - You solve a complex problem that might recur in this project (e.g. a tricky config workaround) — use `scope: "project"`
   - The user explicitly asks you to remember something
+- **`get_memory("notes")`** — Read all saved notes (project notes + global notes + legacy `memories/notes.md`). Call this at session start if the user's request likely involves their past preferences or previous solutions.
+- **`get_memory("project_notes")`** / **`get_memory("global_notes")`** — Read only the current project layer or only the global layer.
 - **`get_memory("project")`** — Read the project's AGENTS.md for project-level instructions.
-- **`search_history`** — Search past conversation history by keyword. Use this when the user asks about a previous solution, or says "last time we did X" or "how did we fix Y before?". Returns the most recent matching assistant responses.
+- **`search_memory`** — Search layered memory and history with BM25 ranking (English camelCase/underscore and Chinese tokenization). Parameters: `query` (required), optional `scope` (`"all"` by default, or `"project"`, `"global"`, `"notes"`, `"legacy"`, `"history"`), and `limit`. Covers project/global notes, legacy `memories/notes.md`, and history `user`/`final` messages.
+- **`search_history`** — Search past conversation history (`user` and assistant `final` messages) by keyword with BM25 ranking. Use this when the user asks about a previous solution, or says "last time we did X" or "how did we fix Y before?".
+- **`forget_note`** — Delete a memory note by `id`. Use `get_memory("notes")` or `search_memory` to find the id first.
 
-**When to proactively save notes**: If the current conversation produced a reusable insight (API quirk, project convention, debugging trick), offer to save it with `remember_note` before the session ends.
+**When to proactively save notes**: If the current conversation produced a reusable insight (API quirk, project convention, debugging trick), offer to save it with `remember_note` before the session ends. Use `scope: "project"` for project-specific knowledge and `scope: "global"` for user-wide preferences.
 
-**When to search history**: Proactively call `search_history` when the user references a past session or problem, before attempting to solve it from scratch.
+**When to search memory/history**: Prefer `search_memory` to look across notes and history at once; use `search_history` when you specifically want past conversation turns. Call them proactively when the user references a past session or problem, before attempting to solve it from scratch.
 
 **When to create a skill**: Use `create_skill` when:
 - The user explicitly says "save this as a skill" or "remember this as a skill"

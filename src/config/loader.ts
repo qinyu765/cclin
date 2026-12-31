@@ -20,7 +20,8 @@ import type { CclinConfig, LLMProviderType, ApprovalPolicy } from './types.js'
 
 /** Resolve the cclin home directory. */
 export function getCclinHome(): string {
-    return process.env.CCLIN_HOME ?? join(homedir(), '.cclin')
+    const configured = process.env.CCLIN_HOME?.trim()
+    return configured || join(homedir(), '.cclin')
 }
 
 /** Resolve the config file path. */

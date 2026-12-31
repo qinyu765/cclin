@@ -39,6 +39,7 @@ const PARALLEL_SAFE_TOOLS = new Set([
     'list_directory',
     'search_files',
     'get_memory',
+    'search_memory',
     'bash',  // 工具本身安全；破坏性命令由 safety.ts 拦截
 ])
 
